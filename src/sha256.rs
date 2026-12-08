@@ -1,9 +1,9 @@
 //! Streaming FIPS 180-4 SHA-256, `O_NOFOLLOW | O_NONBLOCK` safe file I/O, and CSPRNG nonces.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,7 +231,7 @@ pub fn open_regular_file_safe(path: &Path, max_bytes: u64) -> Result<File, Verif
     Ok(file)
 }
 
-pub fn read_utf8_safe(path: &Path, max_bytes: u64) -> Result<String, VerifierError> {
+pub fn read_bytes_safe(path: &Path, max_bytes: u64) -> Result<Vec<u8>, VerifierError> {
     let file = open_regular_file_safe(path, max_bytes)?;
     let mut buf = Vec::new();
     file.take(max_bytes + 1)
@@ -246,9 +246,126 @@ pub fn read_utf8_safe(path: &Path, max_bytes: u64) -> Result<String, VerifierErr
             reason: format!("file grew past {} byte cap during read", max_bytes).into(),
         });
     }
+    Ok(buf)
+}
+
+pub fn read_utf8_safe(path: &Path, max_bytes: u64) -> Result<String, VerifierError> {
+    let buf = read_bytes_safe(path, max_bytes)?;
     String::from_utf8(buf).map_err(|_| VerifierError::UnsafeFile {
         path: path.to_path_buf(),
         reason: "invalid UTF-8 encoding".into(),
+    })
+}
+
+/// Atomically writes `data` to `out_path` via a sibling `O_NOFOLLOW` temp file + `fsync` + `rename`,
+/// rejecting `..` traversal and symlinks along any ancestor or existing target.
+pub fn write_bytes_atomic_safe(
+    out_path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), VerifierError> {
+    if out_path.as_os_str().is_empty() {
+        return Err(VerifierError::UnsafeFile {
+            path: out_path.to_path_buf(),
+            reason: "output path is empty".into(),
+        });
+    }
+    let mut walk = PathBuf::new();
+    for comp in out_path.components() {
+        match comp {
+            Component::RootDir => walk.push("/"),
+            Component::Prefix(p) => walk.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(VerifierError::UnsafeFile {
+                    path: out_path.to_path_buf(),
+                    reason: "parent-directory '..' traversal forbidden in output path".into(),
+                });
+            }
+            Component::Normal(seg) => {
+                walk.push(seg);
+                match fs::symlink_metadata(&walk) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(VerifierError::UnsafeFile {
+                            path: walk,
+                            reason: "symlink forbidden in output path or ancestor".into(),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(source) => return Err(VerifierError::Io { path: walk, source }),
+                }
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(VerifierError::UnsafeFile {
+                path: out_path.to_path_buf(),
+                reason: "output target exists as symlink or non-regular file".into(),
+            });
+        }
+    }
+
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|source| VerifierError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let parent_meta = fs::symlink_metadata(parent).map_err(|source| VerifierError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(VerifierError::UnsafeFile {
+            path: parent.to_path_buf(),
+            reason: "output parent is symlink or non-directory".into(),
+        });
+    }
+
+    let tmp_path = parent.join(format!(".tcb-atomic-{}.tmp", random_nonce_hex()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW).mode(mode & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = opts.open(&tmp_path).map_err(|source| VerifierError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    if let Err(source) = file.write_all(data).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VerifierError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    if let Err(source) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode & 0o777)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VerifierError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+
+    fs::rename(&tmp_path, out_path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        VerifierError::Io {
+            path: out_path.to_path_buf(),
+            source,
+        }
     })
 }
 

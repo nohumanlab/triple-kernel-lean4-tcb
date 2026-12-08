@@ -4,12 +4,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use triple_kernel_lean4_tcb::brick_capsule::{compile_brick, CompileBrickRequest};
 use triple_kernel_lean4_tcb::error::VerifierError;
 use triple_kernel_lean4_tcb::harness::AxiomProfile;
 use triple_kernel_lean4_tcb::runner::{
     run_redteam_manifest, verify_candidate, verify_suite_manifest, VerifierConfig,
 };
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
+use triple_kernel_lean4_tcb::wip_triage::{triage_wip, TriageWipRequest};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,6 +30,12 @@ USAGE:
   triple-kernel-lean4-tcb run-redteam --manifest <redteam_manifest.json>
       [--lean-bin <path>] [--json]
   triple-kernel-lean4-tcb verify-silicon-gate --manifest <false_green_manifest.json> [--json]
+  triple-kernel-lean4-tcb compile-brick --spec <Spec.lean> --candidate <Proof.lean>
+      --kernel <file> [--silicon-receipt <json>] --out <brick.v1.json>
+      [--problem-id <id>] [--lean-bin <path>] [--axiom-profile constructive|classical]
+      [--forbid-marker <str>] [--triple-kernel] [--structural-only] [--json]
+  triple-kernel-lean4-tcb triage-wip --porcelain <file> [--repo-label <slug>]
+      --out <triage_plan.v1.json> [--forbid-marker <str>] [--json]
 ";
 
 fn take_value<'a>(
@@ -78,6 +86,8 @@ fn run_cli(args: &[String]) -> Result<u8, VerifierError> {
         "verify-suite" => cmd_verify_suite(&args[1..]),
         "run-redteam" => cmd_run_redteam(&args[1..]),
         "verify-silicon-gate" => cmd_verify_silicon(&args[1..]),
+        "compile-brick" => cmd_compile_brick(&args[1..]),
+        "triage-wip" => cmd_triage_wip(&args[1..]),
         other => Err(VerifierError::InvalidConfig(
             format!("unknown subcommand '{other}' (run --help)").into(),
         )),
@@ -266,6 +276,145 @@ fn cmd_verify_silicon(args: &[String]) -> Result<u8, VerifierError> {
         );
     }
     Ok(if report.all_expectations_matched { 0 } else { 2 })
+}
+
+fn cmd_compile_brick(args: &[String]) -> Result<u8, VerifierError> {
+    let mut spec: Option<PathBuf> = None;
+    let mut candidate: Option<PathBuf> = None;
+    let mut kernel: Option<PathBuf> = None;
+    let mut silicon_receipt: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut problem_id: Box<str> = "synapse_brick".into();
+    let mut cfg = VerifierConfig::default();
+    let mut structural_only = false;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print!("{USAGE}");
+                return Ok(0);
+            }
+            "--spec" => spec = Some(PathBuf::from(take_value(args, &mut i, "--spec")?)),
+            "--candidate" => {
+                candidate = Some(PathBuf::from(take_value(args, &mut i, "--candidate")?));
+            }
+            "--kernel" => kernel = Some(PathBuf::from(take_value(args, &mut i, "--kernel")?)),
+            "--silicon-receipt" => {
+                silicon_receipt =
+                    Some(PathBuf::from(take_value(args, &mut i, "--silicon-receipt")?));
+            }
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--problem-id" => problem_id = take_value(args, &mut i, "--problem-id")?.into(),
+            "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
+            "--axiom-profile" => {
+                let raw = take_value(args, &mut i, "--axiom-profile")?;
+                cfg.axiom_profile = parse_axiom_profile(raw)?;
+            }
+            "--forbid-marker" => {
+                let m = take_value(args, &mut i, "--forbid-marker")?;
+                cfg.extra_forbidden_markers.push(m.into());
+            }
+            "--triple-kernel" => cfg.enable_triple_kernel = true,
+            "--structural-only" => structural_only = true,
+            "--json" => json_out = true,
+            other => {
+                return Err(VerifierError::InvalidConfig(
+                    format!("unknown flag '{other}' in compile-brick").into(),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let req = CompileBrickRequest {
+        problem_id,
+        spec_path: spec.ok_or_else(|| VerifierError::InvalidConfig("missing --spec".into()))?,
+        candidate_path: candidate
+            .ok_or_else(|| VerifierError::InvalidConfig("missing --candidate".into()))?,
+        kernel_path: kernel
+            .ok_or_else(|| VerifierError::InvalidConfig("missing --kernel".into()))?,
+        silicon_receipt_path: silicon_receipt,
+        out_path: out.ok_or_else(|| VerifierError::InvalidConfig("missing --out".into()))?,
+        verifier_cfg: cfg,
+        structural_only,
+    };
+    let capsule = compile_brick(&req)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&capsule)?);
+    } else {
+        println!(
+            "compile-brick {}: mode={:?} tier={:?} capsule_sha256={} out={}",
+            capsule.problem_id,
+            capsule.proof_gate_mode,
+            capsule.evidence_tier,
+            capsule.capsule_sha256,
+            req.out_path.display()
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_triage_wip(args: &[String]) -> Result<u8, VerifierError> {
+    let mut porcelain: Option<PathBuf> = None;
+    let mut repo_label: Option<Box<str>> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut extra_forbidden_markers: Vec<Box<str>> = Vec::new();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print!("{USAGE}");
+                return Ok(0);
+            }
+            "--porcelain" => {
+                porcelain = Some(PathBuf::from(take_value(args, &mut i, "--porcelain")?));
+            }
+            "--repo-label" => repo_label = Some(take_value(args, &mut i, "--repo-label")?.into()),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--forbid-marker" => {
+                let m = take_value(args, &mut i, "--forbid-marker")?;
+                extra_forbidden_markers.push(m.into());
+            }
+            "--json" => json_out = true,
+            other => {
+                return Err(VerifierError::InvalidConfig(
+                    format!("unknown flag '{other}' in triage-wip").into(),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let req = TriageWipRequest {
+        porcelain_path: porcelain
+            .ok_or_else(|| VerifierError::InvalidConfig("missing --porcelain".into()))?,
+        repo_label,
+        out_path: out.ok_or_else(|| VerifierError::InvalidConfig("missing --out".into()))?,
+        extra_forbidden_markers,
+    };
+    let plan = triage_wip(&req)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        let c = &plan.bucket_counts;
+        println!(
+            "triage-wip {}: total_dirty={} expand_blocked={} promote={} seal={} review={} purge={} hold={} plan_sha256={}",
+            plan.repo_label,
+            plan.total_dirty,
+            plan.expand_blocked,
+            c.promote_brick_candidate,
+            c.seal_evidence_0444,
+            c.review_core_patch,
+            c.purge_transient_noise,
+            c.unclassified_hold,
+            plan.plan_sha256
+        );
+    }
+    Ok(0)
 }
 
 fn main() -> ExitCode {
