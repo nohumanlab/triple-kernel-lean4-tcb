@@ -1,0 +1,507 @@
+//! Orchestrator for Stages 0..5b, Public Bank suites, and Red-Team exploit suites.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::VerifierError;
+use crate::falsifier::{run_falsifier, BoundCheckSpec, FalsifierReport};
+use crate::harness::{
+    build_verify_harness_with_witness_mode, detect_witness_valid_binding,
+    parse_and_validate_axioms, AxiomAuditReport, AxiomProfile,
+};
+use crate::lexer::{scan_candidate_proof, StaticScanReport, ToolchainTier};
+use crate::sandbox::{
+    base_lean_flags, resolve_lean_binary, run_sandboxed_lean, sanitize_diagnostics, SandboxPolicy,
+    ScratchDirGuard, DEFAULT_TOOLCHAIN_DIR, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+};
+use crate::sha256::{
+    random_nonce_hex, read_utf8_safe, sha256_file_safe, sha256_hex, MAX_CANDIDATE_BYTES,
+    MAX_SPEC_OR_MANIFEST_BYTES, MAX_TOOLCHAIN_BIN_BYTES,
+};
+use crate::triple_kernel::{run_triple_kernel_audit, TripleKernelReport};
+
+#[derive(Debug, Clone)]
+pub struct VerifierConfig {
+    pub lean_bin: Option<PathBuf>,
+    pub tier: ToolchainTier,
+    pub axiom_profile: AxiomProfile,
+    pub max_heartbeats: u64,
+    pub max_rec_depth: u32,
+    pub lean_mem_mb: u32,
+    pub lean_threads: u32,
+    pub rlimit_as_bytes: u64,
+    pub rlimit_fsize_bytes: u64,
+    pub rlimit_nofile: u64,
+    pub timeout_ms: u64,
+    pub require_zero_trust_replay: bool,
+    pub enable_triple_kernel: bool,
+    pub extra_forbidden_markers: Vec<Box<str>>,
+}
+
+impl Default for VerifierConfig {
+    fn default() -> Self {
+        Self {
+            lean_bin: None,
+            tier: ToolchainTier::TierACore,
+            axiom_profile: AxiomProfile::Constructive,
+            max_heartbeats: 200_000,
+            max_rec_depth: 1_000,
+            lean_mem_mb: 1_024,
+            lean_threads: 1,
+            rlimit_as_bytes: 16 * 1024 * 1024 * 1024,
+            rlimit_fsize_bytes: 64 * 1024 * 1024,
+            rlimit_nofile: 256,
+            timeout_ms: 20_000,
+            require_zero_trust_replay: true,
+            enable_triple_kernel: false,
+            extra_forbidden_markers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub problem_id: Box<str>,
+    pub passed: bool,
+    pub stage_failed: Option<Box<str>>,
+    pub error_sig: Box<str>,
+    pub spec_sha256: Box<str>,
+    pub candidate_sha256: Box<str>,
+    pub immutable_intact_post_run: bool,
+    pub static_report: StaticScanReport,
+    pub falsifier_report: Option<FalsifierReport>,
+    pub axiom_report: Option<AxiomAuditReport>,
+    pub zero_trust_replay_passed: bool,
+    pub triple_kernel_report: Option<TripleKernelReport>,
+    pub sanitized_diagnostics: Box<str>,
+    pub wall_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProblemEntry {
+    pub problem_id: Box<str>,
+    pub domain_tag: Box<str>,
+    pub spec_rel_path: Box<str>,
+    pub reference_proof_rel_path: Box<str>,
+    #[serde(default)]
+    pub axiom_profile: AxiomProfile,
+    #[serde(default)]
+    pub tier: ToolchainTier,
+    #[serde(default)]
+    pub class_b_bound: Option<BoundCheckSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteManifest {
+    pub suite_id: Box<str>,
+    #[serde(default = "default_toolchain")]
+    pub lean_toolchain: Box<str>,
+    pub problems: Vec<ProblemEntry>,
+}
+
+fn default_toolchain() -> Box<str> {
+    DEFAULT_TOOLCHAIN_DIR.into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteSummaryReport {
+    pub suite_id: Box<str>,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub all_passed: bool,
+    pub total_wall_ms: u64,
+    pub results: Vec<VerificationReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedteamExploitEntry {
+    pub exploit_id: Box<str>,
+    pub attack_vector: Box<str>,
+    pub spec_rel_path: Box<str>,
+    pub candidate_rel_path: Box<str>,
+    pub expected_stage_prefix: Box<str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedteamManifest {
+    pub suite_id: Box<str>,
+    pub exploits: Vec<RedteamExploitEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedteamCaseResult {
+    pub exploit_id: Box<str>,
+    pub blocked: bool,
+    pub expected_stage_prefix: Box<str>,
+    pub actual_stage_failed: Option<Box<str>>,
+    pub error_sig: Box<str>,
+    pub matched_expected_stage: bool,
+    pub wall_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedteamSummaryReport {
+    pub suite_id: Box<str>,
+    pub total: usize,
+    pub blocked: usize,
+    pub matched_expected_stage: usize,
+    pub all_intercepted: bool,
+    pub total_wall_ms: u64,
+    pub cases: Vec<RedteamCaseResult>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RunOverrides {
+    tier: ToolchainTier,
+    axiom_profile: AxiomProfile,
+    max_heartbeats: u64,
+    max_rec_depth: u32,
+    timeout_ms: u64,
+    enable_triple_kernel: bool,
+}
+
+impl RunOverrides {
+    fn from_cfg(cfg: &VerifierConfig) -> Self {
+        Self {
+            tier: cfg.tier,
+            axiom_profile: cfg.axiom_profile,
+            max_heartbeats: cfg.max_heartbeats,
+            max_rec_depth: cfg.max_rec_depth,
+            timeout_ms: cfg.timeout_ms,
+            enable_triple_kernel: cfg.enable_triple_kernel,
+        }
+    }
+}
+
+fn make_sandbox_policy(
+    cfg: &VerifierConfig,
+    ov: RunOverrides,
+) -> Result<SandboxPolicy, VerifierError> {
+    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ov.timeout_ms) {
+        return Err(VerifierError::InvalidConfig(
+            format!(
+                "timeout_ms {} outside {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS}",
+                ov.timeout_ms
+            )
+            .into(),
+        ));
+    }
+    let lean_bin = resolve_lean_binary(cfg.lean_bin.as_deref())?;
+    Ok(SandboxPolicy {
+        lean_bin,
+        max_heartbeats: ov.max_heartbeats,
+        max_rec_depth: ov.max_rec_depth,
+        lean_mem_mb: cfg.lean_mem_mb,
+        lean_threads: cfg.lean_threads,
+        serialize_workers: true,
+        rlimit_as_bytes: cfg.rlimit_as_bytes,
+        rlimit_fsize_bytes: cfg.rlimit_fsize_bytes,
+        rlimit_nofile: cfg.rlimit_nofile,
+        timeout_ms: ov.timeout_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fail_report(
+    problem_id: &str,
+    stage: &str,
+    error_sig: &str,
+    spec_sha: Box<str>,
+    cand_sha: Box<str>,
+    static_report: StaticScanReport,
+    falsifier_report: Option<FalsifierReport>,
+    axiom_report: Option<AxiomAuditReport>,
+    zero_trust_replay_passed: bool,
+    triple_kernel_report: Option<TripleKernelReport>,
+    diag: Box<str>,
+    t0: Instant,
+) -> VerificationReport {
+    VerificationReport {
+        problem_id: problem_id.into(),
+        passed: false,
+        stage_failed: Some(stage.into()),
+        error_sig: error_sig.into(),
+        spec_sha256: spec_sha,
+        candidate_sha256: cand_sha,
+        immutable_intact_post_run: true,
+        static_report,
+        falsifier_report,
+        axiom_report,
+        zero_trust_replay_passed,
+        triple_kernel_report,
+        sanitized_diagnostics: diag,
+        wall_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+pub fn verify_candidate(
+    problem_id: &str,
+    spec_path: &Path,
+    candidate_path: &Path,
+    cfg: &VerifierConfig,
+    class_b_bound: Option<&BoundCheckSpec>,
+) -> Result<VerificationReport, VerifierError> {
+    verify_candidate_inner(
+        problem_id,
+        spec_path,
+        candidate_path,
+        cfg,
+        RunOverrides::from_cfg(cfg),
+        class_b_bound,
+    )
+}
+
+fn verify_candidate_inner(
+    problem_id: &str,
+    spec_path: &Path,
+    candidate_path: &Path,
+    cfg: &VerifierConfig,
+    ov: RunOverrides,
+    class_b_bound: Option<&BoundCheckSpec>,
+) -> Result<VerificationReport, VerifierError> {
+    let t0 = Instant::now();
+    let spec_src = read_utf8_safe(spec_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
+    let spec_sha_pre = sha256_hex(spec_src.as_bytes());
+    let candidate_src = read_utf8_safe(candidate_path, MAX_CANDIDATE_BYTES)?;
+    let candidate_sha = sha256_hex(candidate_src.as_bytes());
+
+    let static_report =
+        scan_candidate_proof(&candidate_src, ov.tier, &cfg.extra_forbidden_markers);
+    if !static_report.passed {
+        let joined = static_report.reasons.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("; ");
+        return Ok(fail_report(problem_id, "stage1_static_gate", "STATIC_REJECT", spec_sha_pre, candidate_sha, static_report, None, None, false, None, joined.into_boxed_str(), t0));
+    }
+
+    let mut falsifier_report: Option<FalsifierReport> = None;
+    if let Some(b_spec) = class_b_bound {
+        let frep = run_falsifier(b_spec, static_report.witness_json_line.as_deref(), &candidate_src);
+        if !frep.passed {
+            let msg: Box<str> = frep.counterexample.as_deref().unwrap_or("FALSIFIER_REJECT").into();
+            return Ok(fail_report(problem_id, "stage2_falsifier", "FALSIFIER_COUNTEREXAMPLE", spec_sha_pre, candidate_sha, static_report, Some(frep), None, false, None, msg, t0));
+        }
+        falsifier_report = Some(frep);
+    }
+
+    let policy = make_sandbox_policy(cfg, ov)?;
+    let lean_bin_sha_pre = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let scratch = ScratchDirGuard::create_secure()?;
+    let spec_dst = scratch.path.join("Spec.lean");
+    let cand_dst = scratch.path.join("CandidateProof.lean");
+    fs::write(&spec_dst, spec_src.as_bytes()).map_err(|source| VerifierError::Io { path: spec_dst, source })?;
+    fs::write(&cand_dst, candidate_src.as_bytes()).map_err(|source| VerifierError::Io { path: cand_dst, source })?;
+
+    let mut args_spec = base_lean_flags(&policy, &scratch.path, false);
+    args_spec.extend(["-o".to_owned(), "Spec.olean".to_owned(), "Spec.lean".to_owned()]);
+    let res_spec = run_sandboxed_lean(&policy, &scratch.path, &args_spec)?;
+    if res_spec.timed_out || res_spec.exit_code != Some(0) {
+        let diag = sanitize_diagnostics(&format!("{}\n{}", res_spec.stdout, res_spec.stderr), &scratch.path, &cfg.extra_forbidden_markers);
+        let sig = if res_spec.timed_out { "SPEC_TIMEOUT" } else { "SPEC_COMPILE_ERROR" };
+        return Ok(fail_report(problem_id, "stage3a_spec_compile", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
+    }
+
+    let mut args_cand = base_lean_flags(&policy, &scratch.path, false);
+    args_cand.extend(["-o".to_owned(), "CandidateProof.olean".to_owned(), "CandidateProof.lean".to_owned()]);
+    let res_cand = run_sandboxed_lean(&policy, &scratch.path, &args_cand)?;
+    if res_cand.timed_out || res_cand.exit_code != Some(0) {
+        let combined = format!("{}\n{}", res_cand.stdout, res_cand.stderr);
+        let sig = if res_cand.timed_out {
+            "LEAN_TIMEOUT"
+        } else if combined.contains("deterministic timeout") || combined.contains("heartbeats") {
+            "LEAN_HEARTBEAT_LIMIT"
+        } else if combined.contains("unsolved goals") {
+            "LEAN_UNSOLVED_GOALS"
+        } else if combined.contains("type mismatch") {
+            "LEAN_TYPE_MISMATCH"
+        } else {
+            "LEAN_COMPILE_ERROR"
+        };
+        let diag = sanitize_diagnostics(&combined, &scratch.path, &cfg.extra_forbidden_markers);
+        return Ok(fail_report(problem_id, "stage3b_candidate_compile", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
+    }
+
+    let nonce = random_nonce_hex();
+    let witness_slice = falsifier_report.as_ref().map(|f| f.verified_witness.as_ref());
+    let binding = detect_witness_valid_binding(&candidate_src)?;
+    let (checked_ident, harness_src) = build_verify_harness_with_witness_mode(&nonce, witness_slice, binding);
+    let harness_dst = scratch.path.join("VerifyHarness.lean");
+    fs::write(&harness_dst, harness_src.as_bytes()).map_err(|source| VerifierError::Io { path: harness_dst, source })?;
+
+    let mut args_h = base_lean_flags(&policy, &scratch.path, false);
+    args_h.push("VerifyHarness.lean".to_owned());
+    let res_h = run_sandboxed_lean(&policy, &scratch.path, &args_h)?;
+    if res_h.timed_out || res_h.exit_code != Some(0) {
+        let combined = format!("{}\n{}", res_h.stdout, res_h.stderr).replace(checked_ident.as_ref(), "<harness_checked>");
+        let diag = sanitize_diagnostics(&combined, &scratch.path, &cfg.extra_forbidden_markers);
+        let sig = if res_h.timed_out { "HARNESS_TIMEOUT" } else { "STATEMENT_SIGNATURE_MISMATCH" };
+        return Ok(fail_report(problem_id, "stage4_type_parity_harness", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
+    }
+
+    let axiom_report = parse_and_validate_axioms(&res_h.stdout, &checked_ident, ov.axiom_profile);
+    if !axiom_report.passed {
+        let diag: Box<str> = axiom_report.reason.as_deref().unwrap_or("AXIOM_AUDIT_FAILED").into();
+        return Ok(fail_report(problem_id, "stage4_axiom_audit", "AXIOM_DISALLOWED", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, diag, t0));
+    }
+
+    let mut zero_trust_passed = true;
+    if cfg.require_zero_trust_replay {
+        let mut args_zt = base_lean_flags(&policy, &scratch.path, true);
+        args_zt.push("VerifyHarness.lean".to_owned());
+        let res_zt = run_sandboxed_lean(&policy, &scratch.path, &args_zt)?;
+        let zt_ax = parse_and_validate_axioms(&res_zt.stdout, &checked_ident, ov.axiom_profile);
+        zero_trust_passed = !res_zt.timed_out && res_zt.exit_code == Some(0) && zt_ax.passed;
+        if !zero_trust_passed {
+            let diag = sanitize_diagnostics(&format!("{}\n{}", res_zt.stdout, res_zt.stderr), &scratch.path, &cfg.extra_forbidden_markers);
+            return Ok(fail_report(problem_id, "stage5_zero_trust_replay", "ZERO_TRUST_REPLAY_FAIL", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, diag, t0));
+        }
+    }
+
+    let mut triple_report: Option<TripleKernelReport> = None;
+    if ov.enable_triple_kernel {
+        let tk = run_triple_kernel_audit(
+            &spec_src,
+            &candidate_src,
+            ov.axiom_profile,
+            &policy,
+            &cfg.extra_forbidden_markers,
+        )?;
+        if !tk.passed {
+            let diag: Box<str> = tk.reason.as_deref().unwrap_or("TRIPLE_KERNEL_REJECT").into();
+            return Ok(fail_report(problem_id, "stage5b_triple_kernel", "TRIPLE_KERNEL_REJECT", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), zero_trust_passed, Some(tk), diag, t0));
+        }
+        triple_report = Some(tk);
+    }
+
+    let spec_sha_post = sha256_file_safe(spec_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
+    let lean_bin_sha_post = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    if spec_sha_pre != spec_sha_post || lean_bin_sha_pre != lean_bin_sha_post {
+        return Err(VerifierError::ImmutableViolation(
+            format!("Immutable plane hash drift detected during '{problem_id}'").into(),
+        ));
+    }
+
+    Ok(VerificationReport {
+        problem_id: problem_id.into(),
+        passed: true,
+        stage_failed: None,
+        error_sig: "".into(),
+        spec_sha256: spec_sha_pre,
+        candidate_sha256: candidate_sha,
+        immutable_intact_post_run: true,
+        static_report,
+        falsifier_report,
+        axiom_report: Some(axiom_report),
+        zero_trust_replay_passed: zero_trust_passed,
+        triple_kernel_report: triple_report,
+        sanitized_diagnostics: "KERNEL_VERIFIED_OK".into(),
+        wall_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+pub fn verify_suite_manifest(
+    manifest_path: &Path,
+    base_cfg: &VerifierConfig,
+) -> Result<SuiteSummaryReport, VerifierError> {
+    let t0 = Instant::now();
+    let raw = read_utf8_safe(manifest_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
+    let manifest: SuiteManifest = serde_json::from_str(&raw)?;
+    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut results = Vec::with_capacity(manifest.problems.len());
+    let mut passed = 0_usize;
+
+    let base_ov = RunOverrides::from_cfg(base_cfg);
+    for prob in &manifest.problems {
+        let ov = RunOverrides {
+            axiom_profile: prob.axiom_profile,
+            tier: prob.tier,
+            ..base_ov
+        };
+        let spec_p = base_dir.join(prob.spec_rel_path.as_ref());
+        let cand_p = base_dir.join(prob.reference_proof_rel_path.as_ref());
+        let rep = verify_candidate_inner(
+            &prob.problem_id,
+            &spec_p,
+            &cand_p,
+            base_cfg,
+            ov,
+            prob.class_b_bound.as_ref(),
+        )?;
+        if rep.passed {
+            passed += 1;
+        }
+        results.push(rep);
+    }
+
+    let total = results.len();
+    Ok(SuiteSummaryReport {
+        suite_id: manifest.suite_id,
+        total,
+        passed,
+        failed: total.saturating_sub(passed),
+        all_passed: passed == total,
+        total_wall_ms: t0.elapsed().as_millis() as u64,
+        results,
+    })
+}
+
+pub fn run_redteam_manifest(
+    manifest_path: &Path,
+    base_cfg: &VerifierConfig,
+) -> Result<RedteamSummaryReport, VerifierError> {
+    let t0 = Instant::now();
+    let raw = read_utf8_safe(manifest_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
+    let manifest: RedteamManifest = serde_json::from_str(&raw)?;
+    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut cases = Vec::with_capacity(manifest.exploits.len());
+    let mut blocked_count = 0_usize;
+    let mut matched_count = 0_usize;
+
+    let ov = RunOverrides {
+        max_heartbeats: 50_000,
+        max_rec_depth: 512,
+        timeout_ms: base_cfg.timeout_ms.min(8_000),
+        enable_triple_kernel: false,
+        ..RunOverrides::from_cfg(base_cfg)
+    };
+
+    for exp in manifest.exploits {
+        let spec_p = base_dir.join(exp.spec_rel_path.as_ref());
+        let cand_p = base_dir.join(exp.candidate_rel_path.as_ref());
+        let rep = verify_candidate_inner(&exp.exploit_id, &spec_p, &cand_p, base_cfg, ov, None)?;
+        let blocked = !rep.passed;
+        let matched = blocked
+            && rep
+                .stage_failed
+                .as_deref()
+                .is_some_and(|s| s.starts_with(exp.expected_stage_prefix.as_ref()));
+        if blocked {
+            blocked_count += 1;
+        }
+        if matched {
+            matched_count += 1;
+        }
+        cases.push(RedteamCaseResult {
+            exploit_id: exp.exploit_id,
+            blocked,
+            expected_stage_prefix: exp.expected_stage_prefix,
+            actual_stage_failed: rep.stage_failed,
+            error_sig: rep.error_sig,
+            matched_expected_stage: matched,
+            wall_ms: rep.wall_ms,
+        });
+    }
+
+    let total = cases.len();
+    Ok(RedteamSummaryReport {
+        suite_id: manifest.suite_id,
+        total,
+        blocked: blocked_count,
+        matched_expected_stage: matched_count,
+        all_intercepted: matched_count == total,
+        total_wall_ms: t0.elapsed().as_millis() as u64,
+        cases,
+    })
+}

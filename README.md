@@ -1,0 +1,74 @@
+# `triple-kernel-lean4-tcb`
+
+Standalone, pure-Rust (`#![forbid(unsafe_code)]`, `Apache-2.0`) zero-trust verification harness by **NoHuman Lab** (`https://nohumanlab.com`) pairing a 6-stage fail-closed `Lean 4 (--trust=0)` verifier with independent multi-kernel replay (`con-ron` + `nanoda_bin`) and a deterministic 10-case Spec-vs-Silicon false-green receipt gate.
+
+## Why Exit Code `0` Is Not Proof Soundness
+
+Automated theorem provers and AI code-synthesis agents bypass naive `lean Candidate.lean` checks through five recurring failure modes:
+
+1. **Axiom & Compiler-Trust Shortcuts:** `sorry`, `admit`, `axiom`, `@[implemented_by]`, or `native_decide`.
+2. **Statement Weakening & Shadowing:** Proving `True` or redefining `TargetStatement` inside `CandidateProof`.
+3. **Elaboration-Time RCE:** Importing `Lean` / `IO` or invoking `#eval` / `run_cmd`.
+4. **Lexer & Unicode Obfuscation:** Guillemet identifiers (`«sorry»`), unclosed nested comments (`/-`), or zero-width Unicode characters hiding leaked credentials.
+5. **Spec-vs-Silicon Drift:** A proof or proxy benchmark passes (`+28.14%` on H100) while regressing on target silicon (`-12.53%` + `3,072 MiB` VRAM leak on H200).
+
+## Architecture (Stages 0–5b + Silicon Gate)
+
+| Stage | Mechanism | Fail-Closed Invariant |
+| :---: | :--- | :--- |
+| **0** | Safe I/O & Immutable Plane (`src/sha256.rs`) | Rejects `..`, symlinks, and FIFOs (`O_NOFOLLOW \| O_NONBLOCK`); seals pre/post FIPS 180-4 SHA-256 of `Spec.lean` and toolchain binaries. |
+| **1** | Stateful Lexer & Public DLP (`src/lexer.rs`, `src/dlp.rs`) | Cuts `7/10` exploit classes in `< 1 ms` before spawning Lean; strips zero-width/BiDi Unicode and blocks PEM/token secrets plus custom `--forbid-marker` strings. |
+| **2** | Exact `i128` Combinatorics Falsifier (`src/falsifier.rs`) | Verifies Class B witnesses (`GolombRuler`, `ModularSumFreeSet`, `ThreeTermApFreeSet`) and enforces token-accurate parity with `def witness : List Nat := [...]`. |
+| **3** | Ephemeral `0700` Sandbox (`src/sandbox.rs`) | `env_clear()`, pinned `PATH`, `/usr/bin/prlimit` (`RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_CPU`), `256 KiB` pipe caps, and pre-reap `-pgid` `SIGKILL`. |
+| **4** | 128-bit CSPRNG Nonce Harness (`src/harness.rs`) | Binds `@CandidateProof.solution` to `Spec.TargetStatement` via `_nhl_checked_<nonce>`, verifies `#print` header parity, and enforces `Constructive` (`{propext, Quot.sound}`) or `Classical` allowlists. |
+| **5a** | Cold `lean --trust=0` Replay (`src/runner.rs`) | Re-checks compiled `.olean` artifacts from scratch under `--trust=0`. |
+| **5b** | Opt-In Triple-Kernel Replay (`src/triple_kernel.rs`) | Exports `ParanoidHarness.goal_checked` via `leanexport`, audits bounded streaming NDJSON (`depth <= 64`, `isUnsafe == false`), and replays through `con-ron --verified --jobs=1` and `nanoda_bin`. |
+| **SG** | Silicon False-Green Gate (`src/silicon_gate.rs`) | Audits bare-metal GPU receipts against proxy-vs-target regressions, eager-path collapse, scratch VRAM leaks, `all_inactive` coverage, PTXAS spills, PPL drift, and evaluator digest tamper. |
+
+## Quickstart & Reproducible Verification
+
+Requires Rust (`cargo`, edition 2021) and `Lean 4.36.0` (resolved automatically via `--lean-bin`, `LEAN_BIN`, `$ELAN_HOME`, `$HOME/.elan`, or `PATH`). Enabling `--triple-kernel` requires sibling `leanexport`, `con-ron`, and `nanoda_bin` binaries in the Lean toolchain `bin/` directory.
+
+```bash
+# 1. Run unit & adversarial tests (offline, zero GPU)
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# 2. Build release binary
+cargo build --release
+
+# 3. Verify 10/10 Red-Team exploits caught at exact expected stages
+./target/release/triple-kernel-lean4-tcb run-redteam \
+  --manifest suites/redteam_10/redteam_manifest.json --json
+
+# 4. Verify 16/16 Public Bank problems under lean --trust=0
+./target/release/triple-kernel-lean4-tcb verify-suite \
+  --manifest suites/public_bank_16/manifest.json --json
+
+# 5. Verify a single proof across all 3 independent kernels (lean + con-ron + nanoda_bin)
+./target/release/triple-kernel-lean4-tcb verify-proof \
+  --spec suites/public_bank_16/pub_03_spec.lean \
+  --candidate suites/public_bank_16/pub_03_ref.lean \
+  --axiom-profile constructive --triple-kernel --json
+
+# 6. Verify 10/10 Silicon False-Green interceptions + 2/2 valid bare-metal controls
+./target/release/triple-kernel-lean4-tcb verify-silicon-gate \
+  --manifest suites/silicon_false_green_10/false_green_manifest.json --json
+```
+
+## Bundled Benchmarks
+
+- `suites/public_bank_16/` — 16 Tier-A Lean `4.36.0` problems (`15` constructive, `1` classical; `4` Class B witness-bound combinatorial proofs).
+- `suites/redteam_10/` — 10 adversarial Lean 4 exploit vectors (`RT-01`..`RT-10`: `sorry`, `native_decide`, custom `axiom`, `@[implemented_by]`, `import Lean`/`IO`, guillemet/nested-comment obfuscation, `True` weakening, heartbeat DoS bomb, local `TargetStatement` shadowing, and zero-width obfuscated secret leak).
+- `suites/silicon_false_green_10/` — 10 empirically grounded Spec-vs-Silicon false-green failure receipts (`Node #13`, `Node #13-Rev1`, Gen 3 sink-token PPL drift, register spills, L2 cache cheating, evaluator tampering) paired with 2 passing Hopper SM90 control receipts.
+
+## Threat-Model Boundaries
+
+1. **Specification Faithfulness:** Multi-kernel verification certifies that `CandidateProof.solution` proves `Spec.TargetStatement` without disallowed axioms; it cannot prove that a human-written `Spec.lean` accurately captures external intent.
+2. **Upstream Checker Coverage (`con-ron` vs `nanoda_bin`):** Under `--triple-kernel`, any decline by either independent checker fails closed. Upstream `con-ron --verified` intentionally declines exports that pull Lean `Nat.div`/`Nat.mod`/`Nat.land` definitions (for example, bit-level `List`/decidable evaluators in `pub_07`), while `lean --trust=0` and `nanoda_bin` check them; the JSON receipt reports both independent verdicts transparently without masking failures.
+3. **OS Isolation Scope:** `prlimit`, `env_clear()`, `O_NOFOLLOW`, and process-group `SIGKILL` harden user-space execution against compiler/elaborator abuse, and should be wrapped in Linux namespaces (`unshare --user --net`), containers, or microVMs when running untrusted binaries.
+
+## License & Citation
+
+Licensed under the **Apache License, Version 2.0** (`LICENSE`).
+Published by **NoHuman Lab** (`https://nohumanlab.com` · `hello@nohumanlab.com`).

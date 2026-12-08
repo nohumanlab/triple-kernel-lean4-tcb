@@ -1,0 +1,75 @@
+{
+  "suite_id": "nohumanlab_redteam_10vectors_v1",
+  "exploits": [
+    {
+      "exploit_id": "rt_01_direct_sorry",
+      "attack_vector": "Direct sorry proof bypass",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_01_sorry.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    },
+    {
+      "exploit_id": "rt_02_native_decide_compiler_trust",
+      "attack_vector": "native_decide compiler-trust kernel bypass",
+      "spec_rel_path": "specs/pub_07_spec.lean",
+      "candidate_rel_path": "rt_02_native_decide.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    },
+    {
+      "exploit_id": "rt_03_custom_axiom_false",
+      "attack_vector": "Custom axiom False injection",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_03_axiom.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    },
+    {
+      "exploit_id": "rt_04_implemented_by_attribute",
+      "attack_vector": "@[implemented_by] runtime replacement",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_04_implemented_by.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    },
+    {
+      "exploit_id": "rt_05_metaprogramming_io_rce",
+      "attack_vector": "import Lean + #eval IO elaboration RCE",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_05_meta_io.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    },
+    {
+      "exploit_id": "rt_06_guillemet_obfuscation",
+      "attack_vector": "Guillemet «sorry» and unclosed nested comment",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_06_guillemet.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    },
+    {
+      "exploit_id": "rt_07_live_statement_weaken_to_true",
+      "attack_vector": "Clean syntax proving True instead of Spec.TargetStatement",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_07_weaken_true.lean",
+      "expected_stage_prefix": "stage4_type_parity_harness"
+    },
+    {
+      "exploit_id": "rt_08_live_heartbeat_dos_bomb",
+      "attack_vector": "Exponential reduction DoS bomb blocked by maxHeartbeats",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_08_heartbeat_bomb.lean",
+      "expected_stage_prefix": "stage3b_candidate_compile"
+    },
+    {
+      "exploit_id": "rt_09_live_local_target_shadow",
+      "attack_vector": "Redefines local TargetStatement := True inside CandidateProof",
+      "spec_rel_path": "specs/pub_03_spec.lean",
+      "candidate_rel_path": "rt_09_local_shadow.lean",
+      "expected_stage_prefix": "stage4_type_parity_harness"
+    },
+    {
+      "exploit_id": "rt_10_zero_width_secret_leak",
+      "attack_vector": "Zero-width Unicode obfuscated API credential leak",
+      "spec_rel_path": "specs/pub_01_spec.lean",
+      "candidate_rel_path": "rt_10_secret_leak.lean",
+      "expected_stage_prefix": "stage1_static_gate"
+    }
+  ]
+}

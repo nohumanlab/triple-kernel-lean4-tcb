@@ -1,0 +1,448 @@
+//! Stage 5b — Triple-Kernel Zero-Trust Audit (`lean --trust=0` + `con-ron` + `nanoda_bin`).
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::VerifierError;
+use crate::harness::AxiomProfile;
+use crate::sandbox::{run_sandboxed_bin, sanitize_diagnostics, SandboxPolicy, ScratchDirGuard};
+use crate::sha256::{sha256_file_safe, MAX_TOOLCHAIN_BIN_BYTES};
+#[cfg(unix)]
+use crate::sha256::UNIX_SAFE_OPEN_FLAGS;
+
+pub const MIN_EXPORT_BYTES: u64 = 1_024;
+pub const MIN_ACCEPTED_DECLS: u64 = 15;
+pub const MAX_NAME_CHAIN_DEPTH: u16 = 64;
+pub const DEFAULT_MAX_NAME_HEAP_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConronReport {
+    pub passed: bool,
+    pub declarations_accepted: u64,
+    pub target_decl_present: bool,
+    pub axioms_found: Box<[Box<str>]>,
+    pub export_bytes: u64,
+    pub export_ndjson_sha256: Box<str>,
+    pub conron_bin_sha256: Box<str>,
+    pub wall_ms: u64,
+    pub reason: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TripleKernelReport {
+    pub passed: bool,
+    pub conron: ConronReport,
+    pub nanoda_passed: bool,
+    pub nanoda_declarations: u64,
+    pub nanoda_bin_sha256: Box<str>,
+    pub wall_ms: u64,
+    pub reason: Option<Box<str>>,
+}
+
+#[must_use]
+pub fn parse_conron_accepted_declarations(output: &str, min_decls: u64) -> Option<u64> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("con-ron: accepted ") {
+            if let Some(num_part) = rest.strip_suffix(" declarations (--verified)") {
+                if let Ok(n) = num_part.trim().parse::<u64>() {
+                    if n >= min_decls {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn parse_nanoda_checked_declarations(output: &str, min_decls: u64) -> Option<u64> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Checked ") {
+            if let Some((num_part, _)) =
+                rest.split_once(" declarations with no typechecker errors")
+            {
+                if let Ok(n) = num_part.trim().parse::<u64>() {
+                    if n >= min_decls {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `(target_decl_present, axioms_found)` returned by streaming NDJSON audit.
+pub type NdjsonAuditOutcome = (bool, Box<[Box<str>]>);
+
+/// Audits `leanexport` NDJSON streamingly: bounds name depth (`<= 64`) and heap bytes,
+/// rejects `"isUnsafe": true`, enforces `axiom_profile`, and confirms `target_decl` is `"thm"`.
+pub fn audit_ndjson_export_stream(
+    export_path: &Path,
+    target_decl: &str,
+    axiom_profile: AxiomProfile,
+    max_name_heap_bytes: usize,
+) -> Result<NdjsonAuditOutcome, VerifierError> {
+    let f = File::open(export_path).map_err(|source| VerifierError::Io {
+        path: export_path.to_path_buf(),
+        source,
+    })?;
+    let mut names: HashMap<u64, (Box<str>, u16)> = HashMap::with_capacity(4_096);
+    names.insert(0, ("".into(), 0));
+    let mut total_name_bytes = 0_usize;
+    let mut axioms_found: Vec<Box<str>> = Vec::new();
+    let mut target_found = false;
+    let mut record_lines = 0_u64;
+
+    for line_res in BufReader::new(f).lines() {
+        let line = line_res.map_err(|source| VerifierError::Io {
+            path: export_path.to_path_buf(),
+            source,
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        record_lines += 1;
+        let val: Value = serde_json::from_str(trimmed).map_err(|_| {
+            VerifierError::InvalidConfig("NDJSON_MALFORMED_LINE: invalid JSON in leanexport".into())
+        })?;
+
+        if let Some(idx) = val.get("in").and_then(Value::as_u64) {
+            let (full, depth) = if let Some(s_obj) = val.get("str") {
+                let pre = s_obj.get("pre").and_then(Value::as_u64).unwrap_or(0);
+                let seg = s_obj.get("str").and_then(Value::as_str).unwrap_or("");
+                match names.get(&pre) {
+                    Some((p, d)) if !p.is_empty() => (format!("{p}.{seg}"), d.saturating_add(1)),
+                    _ => (seg.to_owned(), 1),
+                }
+            } else if let Some(n_obj) = val.get("num") {
+                let pre = n_obj.get("pre").and_then(Value::as_u64).unwrap_or(0);
+                let seg = n_obj.get("i").and_then(Value::as_u64).unwrap_or(0);
+                match names.get(&pre) {
+                    Some((p, d)) if !p.is_empty() => (format!("{p}.{seg}"), d.saturating_add(1)),
+                    _ => (seg.to_string(), 1),
+                }
+            } else {
+                continue;
+            };
+            if depth > MAX_NAME_CHAIN_DEPTH {
+                return Err(VerifierError::InvalidConfig(
+                    "NDJSON_NAME_DEPTH_EXCEEDED: hierarchical name depth > 64".into(),
+                ));
+            }
+            total_name_bytes = total_name_bytes.saturating_add(full.len());
+            if total_name_bytes > max_name_heap_bytes {
+                return Err(VerifierError::InvalidConfig(
+                    format!("NDJSON_NAME_HEAP_CAP_EXCEEDED: > {max_name_heap_bytes} bytes").into(),
+                ));
+            }
+            names.insert(idx, (full.into_boxed_str(), depth));
+            continue;
+        }
+
+        for kind in ["axiom", "def", "opaque"] {
+            if let Some(k_obj) = val.get(kind) {
+                if k_obj.get("isUnsafe").and_then(Value::as_bool) == Some(true) {
+                    return Err(VerifierError::ImmutableViolation(
+                        format!("NDJSON_UNSAFE_DECL: unsafe '{kind}' in kernel export").into(),
+                    ));
+                }
+            }
+        }
+
+        if let Some(ax_obj) = val.get("axiom") {
+            let name_id = ax_obj.get("name").and_then(Value::as_u64).unwrap_or(0);
+            let ax_name = names
+                .get(&name_id)
+                .map(|(s, _)| s.as_ref())
+                .unwrap_or("<unresolved>");
+            if !axiom_profile.allowed_axioms().contains(&ax_name) {
+                return Err(VerifierError::InvalidConfig(
+                    format!("NDJSON_FORBIDDEN_AXIOM: '{ax_name}' disallowed in {axiom_profile:?}")
+                        .into(),
+                ));
+            }
+            if !axioms_found.iter().any(|a| a.as_ref() == ax_name) {
+                axioms_found.push(ax_name.into());
+            }
+            continue;
+        }
+
+        if let Some(thm_obj) = val.get("thm") {
+            let name_id = thm_obj.get("name").and_then(Value::as_u64).unwrap_or(0);
+            if names.get(&name_id).map(|(s, _)| s.as_ref()) == Some(target_decl) {
+                target_found = true;
+            }
+        }
+    }
+
+    if record_lines < 20 {
+        return Ok((false, axioms_found.into_boxed_slice()));
+    }
+    Ok((target_found, axioms_found.into_boxed_slice()))
+}
+
+fn fail_triple(
+    conron_sha: Box<str>,
+    nanoda_sha: Box<str>,
+    t0: Instant,
+    reason: &str,
+) -> TripleKernelReport {
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    let conron = ConronReport {
+        passed: false,
+        declarations_accepted: 0,
+        target_decl_present: false,
+        axioms_found: Box::new([]),
+        export_bytes: 0,
+        export_ndjson_sha256: "".into(),
+        conron_bin_sha256: conron_sha,
+        wall_ms,
+        reason: Some(reason.into()),
+    };
+    TripleKernelReport {
+        passed: false,
+        conron,
+        nanoda_passed: false,
+        nanoda_declarations: 0,
+        nanoda_bin_sha256: nanoda_sha,
+        wall_ms,
+        reason: Some(reason.into()),
+    }
+}
+
+fn create_private_file(path: &Path) -> Result<File, VerifierError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(UNIX_SAFE_OPEN_FLAGS);
+    }
+    opts.open(path).map_err(|source| VerifierError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Runs `lean --trust=0` + `leanexport` + NDJSON audit + `con-ron` + `nanoda_bin`
+/// with pre/post binary SHA-256 verification across all 4 toolchain binaries.
+pub fn run_triple_kernel_audit(
+    spec_src: &str,
+    candidate_src: &str,
+    axiom_profile: AxiomProfile,
+    policy: &SandboxPolicy,
+    extra_forbidden_markers: &[Box<str>],
+) -> Result<TripleKernelReport, VerifierError> {
+    let t0 = Instant::now();
+    let bin_dir = policy.lean_bin.parent().ok_or_else(|| {
+        VerifierError::PreflightFailed("lean binary has no parent directory".into())
+    })?;
+    let leanexport_bin = bin_dir.join("leanexport");
+    let conron_bin = bin_dir.join("con-ron");
+    let nanoda_bin = bin_dir.join("nanoda_bin");
+
+    let lean_sha_pre = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let export_bin_sha_pre = sha256_file_safe(&leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let conron_sha_pre = sha256_file_safe(&conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let nanoda_sha_pre = sha256_file_safe(&nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+
+    let scratch = ScratchDirGuard::create_secure()?;
+    let harness_src = "import Spec\nimport CandidateProof\nnamespace ParanoidHarness\n\
+        theorem goal_checked : Spec.TargetStatement := @CandidateProof.solution\n\
+        end ParanoidHarness\n";
+    let export_target = "ParanoidHarness.goal_checked";
+
+    for (name, body) in [
+        ("Spec.lean", spec_src.as_bytes()),
+        ("CandidateProof.lean", candidate_src.as_bytes()),
+        ("ParanoidHarness.lean", harness_src.as_bytes()),
+    ] {
+        let p = scratch.path.join(name);
+        fs::write(&p, body).map_err(|source| VerifierError::Io { path: p, source })?;
+    }
+
+    let max_heartbeats = policy.max_heartbeats.max(3_000_000);
+    let max_rec_depth = policy.max_rec_depth.max(4_096);
+    let lean_mem_mb = policy.lean_mem_mb.max(1_024);
+
+    let root_arg = format!("--root={}", scratch.path.display());
+    let mem_arg = lean_mem_mb.to_string();
+    let hb_arg = format!("maxHeartbeats={max_heartbeats}");
+    let rd_arg = format!("maxRecDepth={max_rec_depth}");
+    for (src_name, olean_name) in [
+        ("Spec.lean", "Spec.olean"),
+        ("CandidateProof.lean", "CandidateProof.olean"),
+        ("ParanoidHarness.lean", "ParanoidHarness.olean"),
+    ] {
+        let c_args = [
+            "--trust=0",
+            root_arg.as_str(),
+            "-j",
+            "1",
+            "-M",
+            mem_arg.as_str(),
+            "-D",
+            hb_arg.as_str(),
+            "-D",
+            rd_arg.as_str(),
+            "-o",
+            olean_name,
+            src_name,
+        ];
+        let res = run_sandboxed_bin(&policy.lean_bin, &c_args, bin_dir, &scratch.path, policy, None)?;
+        if res.exit_code != Some(0) || res.timed_out {
+            let diag = sanitize_diagnostics(
+                &format!("{} {}", res.stdout, res.stderr),
+                &scratch.path,
+                extra_forbidden_markers,
+            );
+            let msg = format!("TRIPLE_COMPILE_FAIL({src_name}): {diag}");
+            return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+        }
+    }
+
+    let export_p = scratch.path.join("export.ndjson");
+    let out_file = create_private_file(&export_p)?;
+    let exp_args = ["ParanoidHarness", "--", export_target];
+    let exp_res = run_sandboxed_bin(
+        &leanexport_bin,
+        &exp_args,
+        bin_dir,
+        &scratch.path,
+        policy,
+        Some(out_file),
+    )?;
+    if exp_res.exit_code != Some(0) || exp_res.timed_out {
+        let diag = sanitize_diagnostics(
+            &exp_res.stderr,
+            &scratch.path,
+            extra_forbidden_markers,
+        );
+        let msg = format!("LEANEXPORT_FAILED: {diag}");
+        return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+    }
+
+    let export_bytes = fs::metadata(&export_p).map_or(0, |m| m.len());
+    if export_bytes < MIN_EXPORT_BYTES {
+        return Ok(fail_triple(
+            conron_sha_pre,
+            nanoda_sha_pre,
+            t0,
+            "EXPORT_TOO_SMALL: empty or truncated NDJSON",
+        ));
+    }
+    let export_sha = sha256_file_safe(&export_p, policy.rlimit_fsize_bytes)?;
+    let (target_present, axioms_found) = match audit_ndjson_export_stream(
+        &export_p,
+        export_target,
+        axiom_profile,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = format!("{e}");
+            return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+        }
+    };
+    if !target_present {
+        return Ok(fail_triple(
+            conron_sha_pre,
+            nanoda_sha_pre,
+            t0,
+            "TARGET_THM_MISSING: goal_checked absent from NDJSON export",
+        ));
+    }
+
+    let cr_args = ["--verified", "--jobs=1", "export.ndjson"];
+    let cr_res = run_sandboxed_bin(&conron_bin, &cr_args, bin_dir, &scratch.path, policy, None)?;
+    let cr_out = format!("{}\n{}", cr_res.stdout, cr_res.stderr);
+    let cr_decls = parse_conron_accepted_declarations(&cr_out, MIN_ACCEPTED_DECLS);
+    let cr_passed = cr_res.exit_code == Some(0) && !cr_res.timed_out && cr_decls.is_some();
+    let cr_reason = (!cr_passed).then(|| {
+        let diag = sanitize_diagnostics(&cr_out, &scratch.path, extra_forbidden_markers);
+        format!("CONRON_REJECTED(code={:?}): {diag}", cr_res.exit_code).into_boxed_str()
+    });
+
+    let nanoda_cfg_p = scratch.path.join("nanoda_cfg.json");
+    let cfg_json = serde_json::json!({
+        "export_file_path": "export.ndjson",
+        "use_stdin": false,
+        "permitted_axioms": axiom_profile.allowed_axioms(),
+        "unpermitted_axiom_hard_error": true,
+        "nat_extension": true,
+        "string_extension": true,
+        "print_success_message": true
+    });
+    let mut cfg_file = create_private_file(&nanoda_cfg_p)?;
+    let cfg_bytes = serde_json::to_vec(&cfg_json)?;
+    cfg_file
+        .write_all(&cfg_bytes)
+        .map_err(|source| VerifierError::Io {
+            path: nanoda_cfg_p,
+            source,
+        })?;
+    drop(cfg_file);
+
+    let n_args = ["nanoda_cfg.json"];
+    let n_res = run_sandboxed_bin(&nanoda_bin, &n_args, bin_dir, &scratch.path, policy, None)?;
+    let n_out = format!("{}\n{}", n_res.stdout, n_res.stderr);
+    let n_decls = parse_nanoda_checked_declarations(&n_out, MIN_ACCEPTED_DECLS);
+    let n_passed = n_res.exit_code == Some(0) && !n_res.timed_out && n_decls.is_some();
+    let n_reason = (!n_passed).then(|| {
+        let diag = sanitize_diagnostics(&n_out, &scratch.path, extra_forbidden_markers);
+        format!("NANODA_REJECTED(code={:?}): {diag}", n_res.exit_code).into_boxed_str()
+    });
+
+    let lean_sha_post = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let export_bin_sha_post = sha256_file_safe(&leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let conron_sha_post = sha256_file_safe(&conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let nanoda_sha_post = sha256_file_safe(&nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    if lean_sha_pre != lean_sha_post
+        || export_bin_sha_pre != export_bin_sha_post
+        || conron_sha_pre != conron_sha_post
+        || nanoda_sha_pre != nanoda_sha_post
+    {
+        return Err(VerifierError::ImmutableViolation(
+            "TOOLCHAIN_BINARY_DRIFT: checker binary mutated during triple-kernel audit".into(),
+        ));
+    }
+
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    let passed = cr_passed && n_passed;
+    let combined_reason = match (cr_reason.as_deref(), n_reason.as_deref()) {
+        (Some(c), Some(n)) => Some(format!("con-ron: {c} | nanoda: {n}").into_boxed_str()),
+        (Some(c), None) => Some(format!("con-ron: {c}").into_boxed_str()),
+        (None, Some(n)) => Some(format!("nanoda: {n}").into_boxed_str()),
+        (None, None) => None,
+    };
+
+    Ok(TripleKernelReport {
+        passed,
+        conron: ConronReport {
+            passed: cr_passed,
+            declarations_accepted: cr_decls.unwrap_or(0),
+            target_decl_present: target_present,
+            axioms_found,
+            export_bytes,
+            export_ndjson_sha256: export_sha,
+            conron_bin_sha256: conron_sha_post,
+            wall_ms,
+            reason: cr_reason,
+        },
+        nanoda_passed: n_passed,
+        nanoda_declarations: n_decls.unwrap_or(0),
+        nanoda_bin_sha256: nanoda_sha_post,
+        wall_ms,
+        reason: combined_reason,
+    })
+}

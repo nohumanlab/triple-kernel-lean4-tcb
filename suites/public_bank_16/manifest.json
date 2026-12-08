@@ -1,0 +1,154 @@
+{
+  "suite_id": "nohumanlab_public_bank_16_v1",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "problems": [
+    {
+      "problem_id": "pub_01_logic_contrapositive",
+      "domain_tag": "propositional_logic",
+      "spec_rel_path": "pub_01_spec.lean",
+      "reference_proof_rel_path": "pub_01_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_02_classical_peirce_law",
+      "domain_tag": "classical_logic",
+      "spec_rel_path": "pub_02_spec.lean",
+      "reference_proof_rel_path": "pub_02_ref.lean",
+      "axiom_profile": "classical",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_03_nat_gauss_triangular_sum",
+      "domain_tag": "number_theory_induction",
+      "spec_rel_path": "pub_03_spec.lean",
+      "reference_proof_rel_path": "pub_03_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_04_numtheory_consecutive_even",
+      "domain_tag": "modular_arithmetic",
+      "spec_rel_path": "pub_04_spec.lean",
+      "reference_proof_rel_path": "pub_04_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_05_list_append_length_invariant",
+      "domain_tag": "algorithm_invariant",
+      "spec_rel_path": "pub_05_spec.lean",
+      "reference_proof_rel_path": "pub_05_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_06_ledger_seq_monotonicity",
+      "domain_tag": "protocol_invariant",
+      "spec_rel_path": "pub_06_spec.lean",
+      "reference_proof_rel_path": "pub_06_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_07_class_b_golomb_order4",
+      "domain_tag": "combinatorial_bound",
+      "spec_rel_path": "pub_07_spec.lean",
+      "reference_proof_rel_path": "pub_07_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core",
+      "class_b_bound": {
+        "kind": "golomb_ruler",
+        "min_marks": 4,
+        "max_span": 6
+      }
+    },
+    {
+      "problem_id": "pub_08_class_b_sumfree_mod10",
+      "domain_tag": "additive_combinatorics_bound",
+      "spec_rel_path": "pub_08_spec.lean",
+      "reference_proof_rel_path": "pub_08_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core",
+      "class_b_bound": {
+        "kind": "modular_sum_free_set",
+        "modulus": 10,
+        "min_size": 3
+      }
+    },
+    {
+      "problem_id": "pub_09_nat_faulhaber_sum_squares",
+      "domain_tag": "number_theory_induction",
+      "spec_rel_path": "pub_09_spec.lean",
+      "reference_proof_rel_path": "pub_09_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_10_nat_sum_powers_two",
+      "domain_tag": "bitwise_recurrence",
+      "spec_rel_path": "pub_10_spec.lean",
+      "reference_proof_rel_path": "pub_10_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_11_algo_list_reverse_aux_sum",
+      "domain_tag": "algorithm_invariant",
+      "spec_rel_path": "pub_11_spec.lean",
+      "reference_proof_rel_path": "pub_11_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_12_algo_list_map_double_sum",
+      "domain_tag": "algorithm_invariant",
+      "spec_rel_path": "pub_12_spec.lean",
+      "reference_proof_rel_path": "pub_12_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_13_token_bucket_conservation",
+      "domain_tag": "protocol_invariant",
+      "spec_rel_path": "pub_13_spec.lean",
+      "reference_proof_rel_path": "pub_13_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_14_quorum_intersection_strict",
+      "domain_tag": "protocol_invariant",
+      "spec_rel_path": "pub_14_spec.lean",
+      "reference_proof_rel_path": "pub_14_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core"
+    },
+    {
+      "problem_id": "pub_15_class_b_ap3_free_n9",
+      "domain_tag": "combinatorial_bound",
+      "spec_rel_path": "pub_15_spec.lean",
+      "reference_proof_rel_path": "pub_15_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core",
+      "class_b_bound": {
+        "kind": "three_term_ap_free_set",
+        "max_val": 9,
+        "min_size": 5
+      }
+    },
+    {
+      "problem_id": "pub_16_class_b_sumfree_mod13",
+      "domain_tag": "additive_combinatorics_bound",
+      "spec_rel_path": "pub_16_spec.lean",
+      "reference_proof_rel_path": "pub_16_ref.lean",
+      "axiom_profile": "constructive",
+      "tier": "tier_a_core",
+      "class_b_bound": {
+        "kind": "modular_sum_free_set",
+        "modulus": 13,
+        "min_size": 4
+      }
+    }
+  ]
+}

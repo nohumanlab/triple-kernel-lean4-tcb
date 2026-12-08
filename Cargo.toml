@@ -1,0 +1,29 @@
+[package]
+name = "triple-kernel-lean4-tcb"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-trust multi-kernel Lean 4 (--trust=0 + con-ron + nanoda) TCB runner and Spec-vs-Silicon false-green benchmark harness"
+authors = ["NoHuman Lab <hello@nohumanlab.com>"]
+repository = "https://github.com/nohumanlab/triple-kernel-lean4-tcb"
+homepage = "https://nohumanlab.com"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
