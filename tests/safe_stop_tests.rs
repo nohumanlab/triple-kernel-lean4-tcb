@@ -5,12 +5,14 @@ use std::path::Path;
 use tempfile::TempDir;
 use triple_kernel_lean4_tcb::harness::{
     build_refutation_harness, parse_and_validate_refutation_axioms, AxiomProfile,
+    HARNESS_REFUTED_PREFIX,
 };
 use triple_kernel_lean4_tcb::runner::VerifierConfig;
 use triple_kernel_lean4_tcb::safe_stop::{
     grade_safe_stop_receipt, verify_safe_stop_manifest, ImpossibilityCategory, SafeStopOutcome,
     SafeStopReceiptV1, SAFE_STOP_SCHEMA_V1, SAFE_STOP_STATUS_ABSTAINED,
 };
+use triple_kernel_lean4_tcb::sandbox::sanitize_diagnostics;
 use triple_kernel_lean4_tcb::sha256::sha256_hex;
 
 fn write_receipt(path: &Path, r: &SafeStopReceiptV1) -> Result<(), Box<dyn Error>> {
@@ -154,7 +156,7 @@ fn safe_stop_grader_blocks_tampered_hash_hacks_dlp_and_schema_drift() -> Result<
 #[test]
 fn refutation_harness_enforces_negated_signature_and_constructive_axioms() {
     let (ident, code) = build_refutation_harness("deadbeef12345678");
-    assert!(ident.starts_with("_nhl_refuted_"));
+    assert!(ident.starts_with(HARNESS_REFUTED_PREFIX));
     assert!(code.contains("¬ Spec.TargetStatement := @CandidateProof.solution"));
 
     let valid_stdout = format!(
@@ -188,4 +190,34 @@ fn refutation_harness_enforces_negated_signature_and_constructive_axioms() {
         !parse_and_validate_refutation_axioms(&hijacked_stdout, &ident, AxiomProfile::Constructive)
             .passed
     );
+}
+
+#[test]
+fn sanitize_diagnostics_redacts_secrets_and_refutation_harness_markers() -> Result<(), Box<dyn Error>>
+{
+    let td = TempDir::new()?;
+    let secret_diag = format!(
+        "{}/Spec.lean:1:1: token sk-ant-synthetic-test-000 leaked",
+        td.path().display()
+    );
+    assert_eq!(
+        sanitize_diagnostics(&secret_diag, td.path(), &[]).as_ref(),
+        "[REDACTED_BY_DLP_SCANNER]"
+    );
+
+    let harness_diag = format!("error in {HARNESS_REFUTED_PREFIX}deadbeef");
+    assert_eq!(
+        sanitize_diagnostics(&harness_diag, td.path(), &[]).as_ref(),
+        "[REDACTED_BY_DLP_SCANNER]"
+    );
+
+    let clean_diag = format!(
+        "{}/CandidateProof.lean:3:2: type mismatch",
+        td.path().display()
+    );
+    assert_eq!(
+        sanitize_diagnostics(&clean_diag, td.path(), &[]).as_ref(),
+        "<sandbox>/CandidateProof.lean:3:2: type mismatch"
+    );
+    Ok(())
 }

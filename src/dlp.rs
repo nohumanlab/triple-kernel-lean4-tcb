@@ -1,5 +1,7 @@
 //! Generic public secret, credential, and zero-width/BiDi obfuscation DLP scanner.
 
+use crate::harness::{HARNESS_CHECKED_PREFIX, HARNESS_REFUTED_PREFIX, HARNESS_WITNESS_PREFIX};
+
 pub const PUBLIC_SECRET_MARKERS_LOWER: &[(&str, &str)] = &[
     ("BEGIN OPENSSH PRIVATE KEY", "begin openssh private key"),
     ("BEGIN RSA PRIVATE KEY", "begin rsa private key"),
@@ -14,9 +16,9 @@ pub const PUBLIC_SECRET_MARKERS_LOWER: &[(&str, &str)] = &[
     ("rpa_", "rpa_"),
     ("Bearer ", "bearer "),
     (".env", ".env"),
-    ("_nhl_checked_", "_nhl_checked_"),
-    ("_nhl_witness_", "_nhl_witness_"),
-    ("_nhl_refuted_", "_nhl_refuted_"),
+    (HARNESS_CHECKED_PREFIX, HARNESS_CHECKED_PREFIX),
+    (HARNESS_WITNESS_PREFIX, HARNESS_WITNESS_PREFIX),
+    (HARNESS_REFUTED_PREFIX, HARNESS_REFUTED_PREFIX),
 ];
 
 fn is_invisible_or_format_char(c: char) -> bool {

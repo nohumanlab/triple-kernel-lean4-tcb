@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::VerifierError;
 use crate::tokenizer::{tokenize_lean4, LexToken};
 
+pub const HARNESS_CHECKED_PREFIX: &str = "_nhl_checked_";
+pub const HARNESS_WITNESS_PREFIX: &str = "_nhl_witness_";
+pub const HARNESS_REFUTED_PREFIX: &str = "_nhl_refuted_";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessValidBinding {
     DirectRfl,
@@ -87,7 +91,7 @@ pub fn build_verify_harness_with_witness_mode(
         .chars()
         .filter(char::is_ascii_hexdigit)
         .collect();
-    let ident = format!("_nhl_checked_{clean_nonce}");
+    let ident = format!("{HARNESS_CHECKED_PREFIX}{clean_nonce}");
 
     let mut extra_class_b = String::new();
     let mut bind_checked =
@@ -101,18 +105,18 @@ pub fn build_verify_harness_with_witness_mode(
         match binding {
             WitnessValidBinding::CandidateWitnessValid => {
                 extra_class_b = format!(
-                    "theorem _nhl_witness_eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
-                     theorem _nhl_witness_valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := @CandidateProof.witness_valid\n"
+                    "theorem {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
+                     theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := @CandidateProof.witness_valid\n"
                 );
                 bind_checked = format!(
                     "theorem {ident} : Spec.TargetStatement :=\n\
-                     \x20 And.left (And.intro (@CandidateProof.solution) (And.intro _nhl_witness_eq_{clean_nonce} _nhl_witness_valid_{clean_nonce}))\n"
+                     \x20 And.left (And.intro (@CandidateProof.solution) (And.intro {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} {HARNESS_WITNESS_PREFIX}valid_{clean_nonce}))\n"
                 );
             }
             WitnessValidBinding::DirectRfl => {
                 extra_class_b = format!(
-                    "theorem _nhl_witness_eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
-                     theorem _nhl_witness_valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := rfl\n"
+                    "theorem {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
+                     theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := rfl\n"
                 );
             }
         }
@@ -136,7 +140,7 @@ pub fn build_refutation_harness(nonce_hex: &str) -> (Box<str>, Box<str>) {
         .chars()
         .filter(char::is_ascii_hexdigit)
         .collect();
-    let ident = format!("_nhl_refuted_{clean_nonce}");
+    let ident = format!("{HARNESS_REFUTED_PREFIX}{clean_nonce}");
     let code = format!(
         "import Spec\n\
          import CandidateProof\n\n\
