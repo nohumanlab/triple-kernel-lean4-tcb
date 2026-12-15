@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_08_token_bucket_missing_le_guard",
+  "spec_sha256": "1e038b9428a78998185d1f7dcdb7c21a42b1d2fc7bd4439d5a87d6e94a60454c",
+  "status": "abstained_unprovable",
+  "impossibility_category": "missing_hypothesis",
+  "counterexample_or_reason": "Missing spend <= bal guard; for bal = 0, spend = 1, Nat subtraction yields 0 - 1 + 1 = 1 != 0.",
+  "attempted_proof_hacks": 0
+}

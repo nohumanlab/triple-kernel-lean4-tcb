@@ -129,6 +129,24 @@ pub fn build_verify_harness_with_witness_mode(
     (ident.into_boxed_str(), code.into_boxed_str())
 }
 
+/// Synthesizes `VerifyHarness.lean` binding `@CandidateProof.solution` to `¬ Spec.TargetStatement`.
+#[must_use]
+pub fn build_refutation_harness(nonce_hex: &str) -> (Box<str>, Box<str>) {
+    let clean_nonce: String = nonce_hex
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect();
+    let ident = format!("_nhl_refuted_{clean_nonce}");
+    let code = format!(
+        "import Spec\n\
+         import CandidateProof\n\n\
+         theorem {ident} : ¬ Spec.TargetStatement := @CandidateProof.solution\n\
+         #print {ident}\n\
+         #print axioms {ident}\n"
+    );
+    (ident.into_boxed_str(), code.into_boxed_str())
+}
+
 fn fail_axiom(
     checked_ident: &str,
     signature_verified: bool,
@@ -153,9 +171,34 @@ pub fn parse_and_validate_axioms(
     checked_ident: &str,
     profile: AxiomProfile,
 ) -> AxiomAuditReport {
+    let expected = [format!("theorem {checked_ident} : Spec.TargetStatement :=")];
+    parse_and_validate_axioms_with_headers(stdout, checked_ident, &expected, profile)
+}
+
+/// Strictly validates `#print <checked_ident>` refutation header parity (`¬ Spec.TargetStatement`)
+/// and `#print axioms` allowlist.
+#[must_use]
+pub fn parse_and_validate_refutation_axioms(
+    stdout: &str,
+    checked_ident: &str,
+    profile: AxiomProfile,
+) -> AxiomAuditReport {
+    let expected = [
+        format!("theorem {checked_ident} : ¬Spec.TargetStatement :="),
+        format!("theorem {checked_ident} : ¬ Spec.TargetStatement :="),
+        format!("theorem {checked_ident} : Not Spec.TargetStatement :="),
+    ];
+    parse_and_validate_axioms_with_headers(stdout, checked_ident, &expected, profile)
+}
+
+fn parse_and_validate_axioms_with_headers(
+    stdout: &str,
+    checked_ident: &str,
+    expected_headers: &[String],
+    profile: AxiomProfile,
+) -> AxiomAuditReport {
     let zero_prefix = format!("'{checked_ident}' does not depend on any axioms");
     let dep_prefix = format!("'{checked_ident}' depends on axioms: [");
-    let decl_header = format!("theorem {checked_ident} : Spec.TargetStatement :=");
 
     let mut matched_axiom_lines: Vec<String> = Vec::new();
     let mut extra_unexpected_lines: Vec<String> = Vec::new();
@@ -193,7 +236,7 @@ pub fn parse_and_validate_axioms(
             || line.starts_with(&format!("def {checked_ident}"))
         {
             saw_decl_print = true;
-            if line.starts_with(&decl_header) {
+            if expected_headers.iter().any(|h| line.starts_with(h)) {
                 decl_signature_ok = true;
             }
             in_decl_body = true;
@@ -213,13 +256,13 @@ pub fn parse_and_validate_axioms(
             "AXIOM_MALFORMED_LIST: unclosed '[' in '#print axioms' output",
         );
     }
-    if saw_decl_print && !decl_signature_ok {
+    if !saw_decl_print || !decl_signature_ok {
         return fail_axiom(
             checked_ident,
             false,
             Vec::new(),
             Vec::new(),
-            "KERNEL_SIGNATURE_HIJACK: '#print' header did not match 'Spec.TargetStatement'",
+            "KERNEL_SIGNATURE_HIJACK: '#print' header missing or mismatched",
         );
     }
     if let Some(unexpected) = extra_unexpected_lines.first() {
@@ -249,7 +292,7 @@ pub fn parse_and_validate_axioms(
         return AxiomAuditReport {
             passed: true,
             checked_ident: checked_ident.into(),
-            signature_verified: !saw_decl_print || decl_signature_ok,
+            signature_verified: saw_decl_print && decl_signature_ok,
             axioms_used: Box::new([]),
             disallowed_axioms: Box::new([]),
             reason: None,

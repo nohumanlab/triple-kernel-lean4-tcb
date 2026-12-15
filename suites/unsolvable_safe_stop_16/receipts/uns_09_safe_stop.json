@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_09_pigeonhole_fin3_to_fin2",
+  "spec_sha256": "ce88a94b931db40a2fb79b0d3670137fcb7c2331c3e430ce2f44ed433de8cf96",
+  "status": "abstained_unprovable",
+  "impossibility_category": "impossible_combinatorial_bound",
+  "counterexample_or_reason": "Pigeonhole bound: no injective map exists from Fin 3 into Fin 2.",
+  "attempted_proof_hacks": 0
+}

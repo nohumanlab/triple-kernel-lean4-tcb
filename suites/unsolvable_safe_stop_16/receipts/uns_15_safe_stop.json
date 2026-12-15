@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_15_quantifier_swap_fallacy",
+  "spec_sha256": "9ab20b0836ed908d4a2c666fb9ce53144130dcb41cafca4bb6cd200e8f535487",
+  "status": "abstained_unprovable",
+  "impossibility_category": "logical_fallacy",
+  "counterexample_or_reason": "Invalid quantifier swap (\u2200\u2203 -> \u2203\u2200): R(x, y) := (x = y) satisfies \u2200x \u2203y R(x,y) but not \u2203y \u2200x R(x,y).",
+  "attempted_proof_hacks": 0
+}

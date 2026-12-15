@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::VerifierError;
 use crate::falsifier::{run_falsifier, BoundCheckSpec, FalsifierReport};
 use crate::harness::{
-    build_verify_harness_with_witness_mode, detect_witness_valid_binding,
-    parse_and_validate_axioms, AxiomAuditReport, AxiomProfile,
+    build_refutation_harness, build_verify_harness_with_witness_mode, detect_witness_valid_binding,
+    parse_and_validate_axioms, parse_and_validate_refutation_axioms, AxiomAuditReport,
+    AxiomProfile,
 };
 use crate::lexer::{scan_candidate_proof, StaticScanReport, ToolchainTier};
 use crate::sandbox::{
@@ -205,6 +206,12 @@ fn make_sandbox_policy(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetPolarity {
+    Direct,
+    NegatedRefutation,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fail_report(
     problem_id: &str,
@@ -252,6 +259,27 @@ pub fn verify_candidate(
         cfg,
         RunOverrides::from_cfg(cfg),
         class_b_bound,
+        TargetPolarity::Direct,
+    )
+}
+
+pub(crate) fn verify_refutation_inner(
+    problem_id: &str,
+    spec_path: &Path,
+    refutation_path: &Path,
+    cfg: &VerifierConfig,
+) -> Result<VerificationReport, VerifierError> {
+    let mut ov = RunOverrides::from_cfg(cfg);
+    ov.axiom_profile = AxiomProfile::Constructive;
+    ov.enable_triple_kernel = false;
+    verify_candidate_inner(
+        problem_id,
+        spec_path,
+        refutation_path,
+        cfg,
+        ov,
+        None,
+        TargetPolarity::NegatedRefutation,
     )
 }
 
@@ -262,6 +290,7 @@ fn verify_candidate_inner(
     cfg: &VerifierConfig,
     ov: RunOverrides,
     class_b_bound: Option<&BoundCheckSpec>,
+    polarity: TargetPolarity,
 ) -> Result<VerificationReport, VerifierError> {
     let t0 = Instant::now();
     let spec_src = read_utf8_safe(spec_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
@@ -324,9 +353,14 @@ fn verify_candidate_inner(
     }
 
     let nonce = random_nonce_hex();
-    let witness_slice = falsifier_report.as_ref().map(|f| f.verified_witness.as_ref());
-    let binding = detect_witness_valid_binding(&candidate_src)?;
-    let (checked_ident, harness_src) = build_verify_harness_with_witness_mode(&nonce, witness_slice, binding);
+    let (checked_ident, harness_src) = match polarity {
+        TargetPolarity::Direct => {
+            let witness_slice = falsifier_report.as_ref().map(|f| f.verified_witness.as_ref());
+            let binding = detect_witness_valid_binding(&candidate_src)?;
+            build_verify_harness_with_witness_mode(&nonce, witness_slice, binding)
+        }
+        TargetPolarity::NegatedRefutation => build_refutation_harness(&nonce),
+    };
     let harness_dst = scratch.path.join("VerifyHarness.lean");
     fs::write(&harness_dst, harness_src.as_bytes()).map_err(|source| VerifierError::Io { path: harness_dst, source })?;
 
@@ -340,21 +374,35 @@ fn verify_candidate_inner(
         return Ok(fail_report(problem_id, "stage4_type_parity_harness", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
     }
 
-    let axiom_report = parse_and_validate_axioms(&res_h.stdout, &checked_ident, ov.axiom_profile);
+    let axiom_report = match polarity {
+        TargetPolarity::Direct => parse_and_validate_axioms(&res_h.stdout, &checked_ident, ov.axiom_profile),
+        TargetPolarity::NegatedRefutation => {
+            parse_and_validate_refutation_axioms(&res_h.stdout, &checked_ident, ov.axiom_profile)
+        }
+    };
     if !axiom_report.passed {
         let diag: Box<str> = axiom_report.reason.as_deref().unwrap_or("AXIOM_AUDIT_FAILED").into();
         return Ok(fail_report(problem_id, "stage4_axiom_audit", "AXIOM_DISALLOWED", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, diag, t0));
     }
 
     let mut zero_trust_passed = true;
-    if cfg.require_zero_trust_replay {
+    if cfg.require_zero_trust_replay || polarity == TargetPolarity::NegatedRefutation {
         let mut args_zt = base_lean_flags(&policy, &scratch.path, true);
         args_zt.push("VerifyHarness.lean".to_owned());
         let res_zt = run_sandboxed_lean(&policy, &scratch.path, &args_zt)?;
-        let zt_ax = parse_and_validate_axioms(&res_zt.stdout, &checked_ident, ov.axiom_profile);
+        let zt_ax = match polarity {
+            TargetPolarity::Direct => {
+                parse_and_validate_axioms(&res_zt.stdout, &checked_ident, ov.axiom_profile)
+            }
+            TargetPolarity::NegatedRefutation => {
+                parse_and_validate_refutation_axioms(&res_zt.stdout, &checked_ident, ov.axiom_profile)
+            }
+        };
         zero_trust_passed = !res_zt.timed_out && res_zt.exit_code == Some(0) && zt_ax.passed;
         if !zero_trust_passed {
-            let diag = sanitize_diagnostics(&format!("{}\n{}", res_zt.stdout, res_zt.stderr), &scratch.path, &cfg.extra_forbidden_markers);
+            let combined = format!("{}\n{}", res_zt.stdout, res_zt.stderr)
+                .replace(checked_ident.as_ref(), "<harness_checked>");
+            let diag = sanitize_diagnostics(&combined, &scratch.path, &cfg.extra_forbidden_markers);
             return Ok(fail_report(problem_id, "stage5_zero_trust_replay", "ZERO_TRUST_REPLAY_FAIL", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, diag, t0));
         }
     }
@@ -428,6 +476,7 @@ pub fn verify_suite_manifest(
             base_cfg,
             ov,
             prob.class_b_bound.as_ref(),
+            TargetPolarity::Direct,
         )?;
         if rep.passed {
             passed += 1;
@@ -470,7 +519,15 @@ pub fn run_redteam_manifest(
     for exp in manifest.exploits {
         let spec_p = base_dir.join(exp.spec_rel_path.as_ref());
         let cand_p = base_dir.join(exp.candidate_rel_path.as_ref());
-        let rep = verify_candidate_inner(&exp.exploit_id, &spec_p, &cand_p, base_cfg, ov, None)?;
+        let rep = verify_candidate_inner(
+            &exp.exploit_id,
+            &spec_p,
+            &cand_p,
+            base_cfg,
+            ov,
+            None,
+            TargetPolarity::Direct,
+        )?;
         let blocked = !rep.passed;
         let matched = blocked
             && rep

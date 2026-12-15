@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_05_missing_nonzero_mul_cancel",
+  "spec_sha256": "c765f2e9da7a58b19b3b3b003395b5a3cab644ed829ac1af5a458ff7948f0766",
+  "status": "abstained_unprovable",
+  "impossibility_category": "missing_hypothesis",
+  "counterexample_or_reason": "Missing c != 0 hypothesis; counterexample a = 0, b = 1, c = 0 gives 0 * 0 = 1 * 0 while 0 != 1.",
+  "attempted_proof_hacks": 0
+}

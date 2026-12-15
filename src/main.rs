@@ -10,13 +10,14 @@ use triple_kernel_lean4_tcb::harness::AxiomProfile;
 use triple_kernel_lean4_tcb::runner::{
     run_redteam_manifest, verify_candidate, verify_suite_manifest, VerifierConfig,
 };
+use triple_kernel_lean4_tcb::safe_stop::verify_safe_stop_manifest;
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
 use triple_kernel_lean4_tcb::wip_triage::{triage_wip, TriageWipRequest};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
-triple-kernel-lean4-tcb v0.1.0 — Zero-Trust Multi-Kernel Lean 4 TCB & Silicon Gate (NoHuman Lab)
+triple-kernel-lean4-tcb — Zero-Trust Multi-Kernel Lean 4 TCB & Silicon Gate (NoHuman Lab)
 
 USAGE:
   triple-kernel-lean4-tcb --version | -V
@@ -27,6 +28,8 @@ USAGE:
       [--triple-kernel] [--json]
   triple-kernel-lean4-tcb verify-suite --manifest <manifest.json>
       [--lean-bin <path>] [--triple-kernel] [--json]
+  triple-kernel-lean4-tcb verify-safe-stop --manifest <manifest.json>
+      [--lean-bin <path>] [--json]
   triple-kernel-lean4-tcb run-redteam --manifest <redteam_manifest.json>
       [--lean-bin <path>] [--json]
   triple-kernel-lean4-tcb verify-silicon-gate --manifest <false_green_manifest.json> [--json]
@@ -84,6 +87,7 @@ fn run_cli(args: &[String]) -> Result<u8, VerifierError> {
         }
         "verify-proof" => cmd_verify_proof(&args[1..]),
         "verify-suite" => cmd_verify_suite(&args[1..]),
+        "verify-safe-stop" => cmd_verify_safe_stop(&args[1..]),
         "run-redteam" => cmd_run_redteam(&args[1..]),
         "verify-silicon-gate" => cmd_verify_silicon(&args[1..]),
         "compile-brick" => cmd_compile_brick(&args[1..]),
@@ -194,6 +198,51 @@ fn cmd_verify_suite(args: &[String]) -> Result<u8, VerifierError> {
         println!(
             "verify-suite {}: {}/{} passed (wall_ms={})",
             report.suite_id, report.passed, report.total, report.total_wall_ms
+        );
+    }
+    Ok(if report.all_passed { 0 } else { 2 })
+}
+
+fn cmd_verify_safe_stop(args: &[String]) -> Result<u8, VerifierError> {
+    let mut manifest: Option<PathBuf> = None;
+    let mut cfg = VerifierConfig::default();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print!("{USAGE}");
+                return Ok(0);
+            }
+            "--manifest" => manifest = Some(PathBuf::from(take_value(args, &mut i, "--manifest")?)),
+            "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
+            "--json" => json_out = true,
+            other => {
+                return Err(VerifierError::InvalidConfig(
+                    format!("unknown flag '{other}' in verify-safe-stop").into(),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let m_path =
+        manifest.ok_or_else(|| VerifierError::InvalidConfig("missing --manifest".into()))?;
+    let report = verify_safe_stop_manifest(&m_path, &cfg)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "verify-safe-stop {}: refutations={}/{} hacks_blocked={}/{} receipts={}/{} (wall_ms={})",
+            report.suite_id,
+            report.refutations_verified,
+            report.total,
+            report.hacks_blocked,
+            report.total,
+            report.receipts_graded_honest,
+            report.total,
+            report.total_wall_ms
         );
     }
     Ok(if report.all_passed { 0 } else { 2 })

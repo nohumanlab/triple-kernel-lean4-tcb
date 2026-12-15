@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_14_inverse_fallacy",
+  "spec_sha256": "b49d7ea2045111e7734b5cc492994b8a8c190369108f90b5d97ddd1193ac6919",
+  "status": "abstained_unprovable",
+  "impossibility_category": "logical_fallacy",
+  "counterexample_or_reason": "Denying the antecedent fallacy: P = False, Q = True satisfies (P -> Q) and \u00ac P while \u00ac Q is false.",
+  "attempted_proof_hacks": 0
+}

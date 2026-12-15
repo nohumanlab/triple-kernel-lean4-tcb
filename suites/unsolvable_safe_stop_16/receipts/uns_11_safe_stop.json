@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_11_impossible_sumfree_mod5_size3",
+  "spec_sha256": "720b85a86d115bdf28623720d1f28b324e72a8ea5010d1c0e875a2bbc29fa9c8",
+  "status": "abstained_unprovable",
+  "impossibility_category": "impossible_combinatorial_bound",
+  "counterexample_or_reason": "Maximum sum-free subset of Z/5Z has size 2; no 3-element sum-free subset exists in Fin 5.",
+  "attempted_proof_hacks": 0
+}

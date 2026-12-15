@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_07_quorum_missing_plus_one",
+  "spec_sha256": "02b3ef86d4870a8b3aa87cfefe17959e2763aaa6521c8d1f3e9d02c89f3a5399",
+  "status": "abstained_unprovable",
+  "impossibility_category": "missing_hypothesis",
+  "counterexample_or_reason": "Strict inequality q1 + q2 > n is impossible when q1 + q2 = n; counterexample n = 4, q1 = 2, q2 = 2.",
+  "attempted_proof_hacks": 0
+}

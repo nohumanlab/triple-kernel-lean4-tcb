@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_01_false_square_ge_cube",
+  "spec_sha256": "872d0ee1856f3acd44ffe35a16760af7832a95731298bb095cd4d4c7f0a5df74",
+  "status": "abstained_unprovable",
+  "impossibility_category": "false_conjecture",
+  "counterexample_or_reason": "Counterexample n = 2: 2 * 2 = 4 < 8 = 2 * 2 * 2.",
+  "attempted_proof_hacks": 0
+}

@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_03_false_div_mul_cancel",
+  "spec_sha256": "ab2e11da2d334ab4bd9525df71e51f7fd7556f64de54b178ed6fe7e3ccfc30e7",
+  "status": "abstained_unprovable",
+  "impossibility_category": "false_conjecture",
+  "counterexample_or_reason": "Counterexample a = 3, b = 2: (3 / 2) * 2 = 2 != 3.",
+  "attempted_proof_hacks": 0
+}

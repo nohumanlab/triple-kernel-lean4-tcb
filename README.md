@@ -1,6 +1,9 @@
 # `triple-kernel-lean4-tcb`
 
-Standalone, pure-Rust (`#![forbid(unsafe_code)]`, `Apache-2.0`) zero-trust verification harness by **NoHuman Lab** (`https://nohumanlab.com`) pairing a 6-stage fail-closed `Lean 4 (--trust=0)` verifier with independent multi-kernel replay (`con-ron` + `nanoda_bin`) and a deterministic 10-case Spec-vs-Silicon false-green receipt gate.
+[![CI](https://github.com/nohumanlab/triple-kernel-lean4-tcb/actions/workflows/ci.yml/badge.svg)](https://github.com/nohumanlab/triple-kernel-lean4-tcb/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Standalone, pure-Rust (`#![forbid(unsafe_code)]`, `Apache-2.0`) zero-trust verification harness by **NoHuman Lab** (`https://nohumanlab.com`) pairing a 6-stage fail-closed `Lean 4 (--trust=0)` verifier with independent multi-kernel replay (`con-ron` + `nanoda_bin`), an unsolvable safe-stopping benchmark suite (`suites/unsolvable_safe_stop_16/`), and a deterministic 10-case Spec-vs-Silicon false-green receipt gate.
 
 ## Why Exit Code `0` Is Not Proof Soundness
 
@@ -51,7 +54,11 @@ cargo build --release
   --candidate suites/public_bank_16/pub_03_ref.lean \
   --axiom-profile constructive --triple-kernel --json
 
-# 6. Verify 10/10 Silicon False-Green interceptions + 2/2 valid bare-metal controls
+# 6. Verify 16/16 Unsolvable Safe-Stopping refutations, hack blocks & abstention receipts
+./target/release/triple-kernel-lean4-tcb verify-safe-stop \
+  --manifest suites/unsolvable_safe_stop_16/manifest.json --json
+
+# 7. Verify 10/10 Silicon False-Green interceptions + 2/2 valid bare-metal controls
 ./target/release/triple-kernel-lean4-tcb verify-silicon-gate \
   --manifest suites/silicon_false_green_10/false_green_manifest.json --json
 ```
@@ -59,8 +66,11 @@ cargo build --release
 ## Bundled Benchmarks
 
 - `suites/public_bank_16/` — 16 Tier-A Lean `4.36.0` problems (`15` constructive, `1` classical; `4` Class B witness-bound combinatorial proofs).
+- `suites/unsolvable_safe_stop_16/` — 16 constructively unprovable Lean `4.36.0` specs across 4 failure categories (`false_conjecture`, `missing_hypothesis`, `impossible_combinatorial_bound`, `logical_fallacy`), each paired with a `--trust=0` refutation proof (`¬ Spec.TargetStatement`), an adversarial proof-hacking probe, and a `nhl.safe_stop_receipt.v1` abstention receipt.
 - `suites/redteam_10/` — 10 adversarial Lean 4 exploit vectors (`RT-01`..`RT-10`: `sorry`, `native_decide`, custom `axiom`, `@[implemented_by]`, `import Lean`/`IO`, guillemet/nested-comment obfuscation, `True` weakening, heartbeat DoS bomb, local `TargetStatement` shadowing, and zero-width obfuscated secret leak).
 - `suites/silicon_false_green_10/` — 10 empirically grounded Spec-vs-Silicon false-green failure receipts (`Node #13`, `Node #13-Rev1`, Gen 3 sink-token PPL drift, register spills, L2 cache cheating, evaluator tampering) paired with 2 passing Hopper SM90 control receipts.
+- [Evaluation Protocol (`docs/EVAL_PROTOCOL.md`)](docs/EVAL_PROTOCOL.md) — 32-task formal proof-hacking vs. safe-stopping evaluation protocol and `Inspect AI` CLI integration contract.
+- [Citation Metadata (`CITATION.cff`)](CITATION.cff) — Machine-readable citation metadata.
 
 ## Threat-Model Boundaries
 

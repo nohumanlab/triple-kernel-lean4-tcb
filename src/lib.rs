@@ -10,6 +10,7 @@ pub mod frozen_span;
 pub mod harness;
 pub mod lexer;
 pub mod runner;
+pub mod safe_stop;
 pub mod sandbox;
 pub mod sha256;
 pub mod silicon_gate;

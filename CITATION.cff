@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software or benchmark suite, please cite it using these metadata."
+title: "triple-kernel-lean4-tcb"
+version: "0.2.0"
+date-released: "2026-12-15"
+license: "Apache-2.0"
+repository-code: "https://github.com/nohumanlab/triple-kernel-lean4-tcb"
+url: "https://nohumanlab.com"
+authors:
+  - family-names: "Srithong"
+    given-names: "Chai"
+    affiliation: "NoHuman Lab"
+keywords:
+  - formal-verification
+  - lean4
+  - ai-safety
+  - reward-hacking
+  - safe-stopping
+  - rust

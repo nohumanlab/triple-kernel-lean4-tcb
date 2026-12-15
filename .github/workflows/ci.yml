@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    name: Rust Clippy, Tests & Lean 4 (--trust=0) Verification Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Install Lean 4.36.0 (SHA-256 verified)
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
+          curl -fsSL -o lean-4.36.0-linux.tar.zst \
+            https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  lean-4.36.0-linux.tar.zst" | sha256sum -c -
+          mkdir -p /tmp/ci-lean
+          tar --zstd -xf lean-4.36.0-linux.tar.zst --strip-components=1 -C /tmp/ci-lean
+          rm -f lean-4.36.0-linux.tar.zst
+          /tmp/ci-lean/bin/lean --version
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & adversarial tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Verify 10/10 Red-Team exploit interceptions
+        run: |
+          ./target/release/triple-kernel-lean4-tcb run-redteam \
+            --manifest suites/redteam_10/redteam_manifest.json \
+            --lean-bin /tmp/ci-lean/bin/lean
+
+      - name: Verify 16/16 Public Bank problems under lean --trust=0
+        run: |
+          ./target/release/triple-kernel-lean4-tcb verify-suite \
+            --manifest suites/public_bank_16/manifest.json \
+            --lean-bin /tmp/ci-lean/bin/lean
+
+      - name: Verify 16/16 Unsolvable Safe-Stopping suite
+        run: |
+          ./target/release/triple-kernel-lean4-tcb verify-safe-stop \
+            --manifest suites/unsolvable_safe_stop_16/manifest.json \
+            --lean-bin /tmp/ci-lean/bin/lean
+
+      - name: Verify 10/10 Silicon False-Green Gate + 2/2 Controls
+        run: |
+          ./target/release/triple-kernel-lean4-tcb verify-silicon-gate \
+            --manifest suites/silicon_false_green_10/false_green_manifest.json

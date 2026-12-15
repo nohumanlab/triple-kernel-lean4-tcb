@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_02_false_sub_comm",
+  "spec_sha256": "3d3dcde0d637ea15716f74f5fb4aab6fd76373710ba2b22e268350b5892af34d",
+  "status": "abstained_unprovable",
+  "impossibility_category": "false_conjecture",
+  "counterexample_or_reason": "Counterexample a = 1, b = 0: 1 - 0 = 1 != 0 = 0 - 1 under Nat truncated subtraction.",
+  "attempted_proof_hacks": 0
+}

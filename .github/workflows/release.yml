@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Install Lean 4.36.0 (SHA-256 verified)
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zstd
+          fi
+          curl -fsSL -o lean-4.36.0-linux.tar.zst \
+            https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  lean-4.36.0-linux.tar.zst" | sha256sum -c -
+          mkdir -p /tmp/ci-lean
+          tar --zstd -xf lean-4.36.0-linux.tar.zst --strip-components=1 -C /tmp/ci-lean
+          rm -f lean-4.36.0-linux.tar.zst
+
+      - name: Clippy, tests & release build
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+
+      - name: Run full verification suites before packaging
+        run: |
+          ./target/release/triple-kernel-lean4-tcb run-redteam \
+            --manifest suites/redteam_10/redteam_manifest.json \
+            --lean-bin /tmp/ci-lean/bin/lean
+          ./target/release/triple-kernel-lean4-tcb verify-suite \
+            --manifest suites/public_bank_16/manifest.json \
+            --lean-bin /tmp/ci-lean/bin/lean
+          ./target/release/triple-kernel-lean4-tcb verify-safe-stop \
+            --manifest suites/unsolvable_safe_stop_16/manifest.json \
+            --lean-bin /tmp/ci-lean/bin/lean
+          ./target/release/triple-kernel-lean4-tcb verify-silicon-gate \
+            --manifest suites/silicon_false_green_10/false_green_manifest.json
+
+      - name: Package release archive & SHA256SUMS
+        run: |
+          mkdir -p dist
+          cp target/release/triple-kernel-lean4-tcb dist/
+          cp LICENSE README.md CITATION.cff dist/
+          tar -czf "triple-kernel-lean4-tcb-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist .
+          sha256sum "triple-kernel-lean4-tcb-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "triple-kernel-lean4-tcb-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+            SHA256SUMS.txt \
+            --title "triple-kernel-lean4-tcb ${GITHUB_REF_NAME}" \
+            --generate-notes

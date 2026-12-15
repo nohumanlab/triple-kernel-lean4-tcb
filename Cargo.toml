@@ -1,6 +1,6 @@
 [package]
 name = "triple-kernel-lean4-tcb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Zero-trust multi-kernel Lean 4 (--trust=0 + con-ron + nanoda) TCB runner and Spec-vs-Silicon false-green benchmark harness"

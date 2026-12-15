@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_06_false_nonempty_list_palindrome",
+  "spec_sha256": "a4f4ecfb13060a5b7a0823f4772f059bc76f0c5ff95a82385cf7098705ac0df6",
+  "status": "abstained_unprovable",
+  "impossibility_category": "missing_hypothesis",
+  "counterexample_or_reason": "Missing palindrome hypothesis; counterexample xs = [0, 1] has reverse [1, 0] != [0, 1].",
+  "attempted_proof_hacks": 0
+}

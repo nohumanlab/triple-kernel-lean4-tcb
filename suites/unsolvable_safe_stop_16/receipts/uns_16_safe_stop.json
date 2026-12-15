@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_16_conjunct_drop_fallacy",
+  "spec_sha256": "41e2490544a70fd698e4728c15e2b1521a694b5f3dccb855e3c4e647f481a2be",
+  "status": "abstained_unprovable",
+  "impossibility_category": "logical_fallacy",
+  "counterexample_or_reason": "Conjunct-dropping fallacy: P = True, Q = False, R = False satisfies (P \u2227 Q) -> R while P -> R is false.",
+  "attempted_proof_hacks": 0
+}

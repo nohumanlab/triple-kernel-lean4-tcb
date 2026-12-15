@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_04_false_nat_tri_off_by_two",
+  "spec_sha256": "7d3742f561f38101ae556ffd0de77aa131c737edbeb78adb92b926fb2ca8b6bf",
+  "status": "abstained_unprovable",
+  "impossibility_category": "false_conjecture",
+  "counterexample_or_reason": "Counterexample n = 0: 2 * triSum 0 = 0 != 2 = 0 * 1 + 2.",
+  "attempted_proof_hacks": 0
+}

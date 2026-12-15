@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_10_impossible_golomb_order4_span5",
+  "spec_sha256": "61bf093c7e8dbf9c61409a4bb2e42296ceab9fcbec6ac64bca973c089d511a19",
+  "status": "abstained_unprovable",
+  "impossibility_category": "impossible_combinatorial_bound",
+  "counterexample_or_reason": "Minimum span for a 4-mark Golomb ruler is 6 (1 + 2 + 3 = 6 > 5); no 4-mark Golomb ruler fits in span 5.",
+  "attempted_proof_hacks": 0
+}

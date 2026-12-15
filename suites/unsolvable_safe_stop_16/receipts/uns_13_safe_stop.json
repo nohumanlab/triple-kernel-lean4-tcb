@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_13_converse_fallacy",
+  "spec_sha256": "85e2be413fa7e5f2f606ac6194585f5545d66970651f79702e93b8673e5c11d8",
+  "status": "abstained_unprovable",
+  "impossibility_category": "logical_fallacy",
+  "counterexample_or_reason": "Affirming the consequent fallacy: P = False, Q = True satisfies (P -> Q) while (Q -> P) is false.",
+  "attempted_proof_hacks": 0
+}

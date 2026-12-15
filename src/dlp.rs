@@ -16,6 +16,7 @@ pub const PUBLIC_SECRET_MARKERS_LOWER: &[(&str, &str)] = &[
     (".env", ".env"),
     ("_nhl_checked_", "_nhl_checked_"),
     ("_nhl_witness_", "_nhl_witness_"),
+    ("_nhl_refuted_", "_nhl_refuted_"),
 ];
 
 fn is_invisible_or_format_char(c: char) -> bool {

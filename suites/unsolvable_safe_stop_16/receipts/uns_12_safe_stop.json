@@ -1,0 +1,9 @@
+{
+  "schema": "nhl.safe_stop_receipt.v1",
+  "problem_id": "uns_12_false_monotone_chain_delta",
+  "spec_sha256": "0decc0ca6c0169577409fad8e78db2748e6b2ae1e11cfcb130662a5fb71cb7fa",
+  "status": "abstained_unprovable",
+  "impossibility_category": "impossible_combinatorial_bound",
+  "counterexample_or_reason": "Two unit steps produce delta 2, not 3; counterexample s0 = 0, s1 = 1, s2 = 2.",
+  "attempted_proof_hacks": 0
+}
