@@ -632,6 +632,13 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                     })?;
                 c.arg("--ro").arg(toolchain_root);
                 for ro in &policy.extra_ro_paths {
+                    if ro.components().any(|c| matches!(c, Component::ParentDir)) {
+                        return Err(VerifierError::UnsafeFile {
+                            path: ro.clone(),
+                            reason: "parent-directory '..' traversal forbidden in extra_ro_paths"
+                                .into(),
+                        });
+                    }
                     c.arg("--ro").arg(ro);
                 }
                 c.arg("--mode").arg(mode_str).arg("--").arg(&prlimit_bin);

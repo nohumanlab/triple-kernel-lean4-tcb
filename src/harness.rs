@@ -9,6 +9,7 @@ pub const HARNESS_CHECKED_PREFIX: &str = "_nhl_checked_";
 pub const HARNESS_WITNESS_PREFIX: &str = "_nhl_witness_";
 pub const HARNESS_REFUTED_PREFIX: &str = "_nhl_refuted_";
 pub const EXPECTED_TARGET_TYPE_CONST: &str = "Spec.TargetStatement";
+pub const EXPECTED_VALID_WITNESS_CONST: &str = "Spec.ValidWitness";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessValidBinding {
@@ -69,7 +70,7 @@ pub fn detect_witness_valid_binding(
                 LexToken::Ident { raw: t6, had_guillemet: false },
             ] if t0.as_ref() == "theorem"
                 && t1.as_ref() == "witness_valid"
-                && t3.as_ref() == "Spec.ValidWitness"
+                && t3.as_ref() == EXPECTED_VALID_WITNESS_CONST
                 && t4.as_ref() == "witness"
                 && t6.as_ref() == "true"
         )
@@ -109,7 +110,7 @@ pub fn build_verify_harness_with_witness_mode(
         };
         extra_class_b = format!(
             "theorem {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
-             theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := {valid_rhs}\n"
+             theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : {EXPECTED_VALID_WITNESS_CONST} CandidateProof.witness = true := {valid_rhs}\n"
         );
         bind_checked = format!(
             "theorem {ident} : {EXPECTED_TARGET_TYPE_CONST} :=\n\
@@ -139,7 +140,7 @@ pub fn build_refutation_harness(nonce_hex: &str) -> (Box<str>, Box<str>) {
     let code = format!(
         "import Spec\n\
          import CandidateProof\n\n\
-         theorem {ident} : ¬ Spec.TargetStatement := @CandidateProof.solution\n\
+         theorem {ident} : ¬ {EXPECTED_TARGET_TYPE_CONST} := @CandidateProof.solution\n\
          #print {ident}\n\
          #print axioms {ident}\n"
     );
@@ -183,9 +184,9 @@ pub fn parse_and_validate_refutation_axioms(
     profile: AxiomProfile,
 ) -> AxiomAuditReport {
     let expected = [
-        format!("theorem {checked_ident} : ¬Spec.TargetStatement :="),
-        format!("theorem {checked_ident} : ¬ Spec.TargetStatement :="),
-        format!("theorem {checked_ident} : Not Spec.TargetStatement :="),
+        format!("theorem {checked_ident} : ¬{EXPECTED_TARGET_TYPE_CONST} :="),
+        format!("theorem {checked_ident} : ¬ {EXPECTED_TARGET_TYPE_CONST} :="),
+        format!("theorem {checked_ident} : Not {EXPECTED_TARGET_TYPE_CONST} :="),
     ];
     parse_and_validate_axioms_with_headers(stdout, checked_ident, &expected, profile)
 }
