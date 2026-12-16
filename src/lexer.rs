@@ -68,6 +68,9 @@ const COMMAND_ONLY_FORBIDDEN_KEYWORDS: &[&str] = &[
     "module",
 ];
 
+/// Strict allowlist of unambiguous expression/binder predecessors for `COMMAND_ONLY_FORBIDDEN_KEYWORDS`.
+/// Any command keyword appearing at file/statement start, after `import`/`namespace`/`section`/`end`/
+/// modifiers (`local`/`scoped`/`private`/`protected`), or in an ambiguous position fails closed.
 fn is_expression_or_binder_context(
     tokens: &[LexToken<'_>],
     idx: usize,

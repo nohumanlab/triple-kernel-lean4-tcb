@@ -40,22 +40,29 @@ fn parse_checker_decl_count(
     exact_suffix: bool,
     min_decls: u64,
 ) -> Option<u64> {
+    let mut found: Option<u64> = None;
     for line in output.lines() {
         let Some(rest) = line.trim().strip_prefix(prefix) else {
             continue;
         };
         let num_part = if exact_suffix {
-            rest.strip_suffix(suffix)
+            rest.strip_suffix(suffix)?
         } else {
-            rest.split_once(suffix).map(|(n, _)| n)
-        };
-        if let Some(Ok(n)) = num_part.map(|s| s.trim().parse::<u64>()) {
-            if n >= min_decls {
-                return Some(n);
+            let (num, tail) = rest.split_once(suffix)?;
+            if !(tail.is_empty() || tail.starts_with(" in ") || tail.starts_with(", ")) {
+                return None;
             }
+            num
+        };
+        let Ok(n) = num_part.trim().parse::<u64>() else {
+            return None;
+        };
+        if n < min_decls || found.is_some() {
+            return None;
         }
+        found = Some(n);
     }
-    None
+    found
 }
 
 #[must_use]

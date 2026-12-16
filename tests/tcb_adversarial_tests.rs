@@ -795,6 +795,42 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
         ),
         Some(MIN_NANODA_CHECKED_DECLS)
     );
+    assert_eq!(
+        parse_nanoda_checked_declarations(
+            "Checked 6 declarations with no typechecker errors, 1 pretty printer errors: [\"Unable to print axioms\"]\n",
+            MIN_NANODA_CHECKED_DECLS
+        ),
+        Some(6)
+    );
+    // Negative parser bounds: garbage tails, non-numeric counts, and duplicate summary lines fail closed.
+    assert_eq!(
+        parse_nanoda_checked_declarations(
+            "Checked 100 declarations with no typechecker errors FAILED\n",
+            MIN_NANODA_CHECKED_DECLS
+        ),
+        None
+    );
+    assert_eq!(
+        parse_conron_accepted_declarations(
+            "con-ron: accepted abc declarations (--verified)\n",
+            MIN_CONRON_ACCEPTED_DECLS
+        ),
+        None
+    );
+    assert_eq!(
+        parse_conron_accepted_declarations(
+            "con-ron: accepted 100 declarations (--verified)\ncon-ron: accepted 200 declarations (--verified)\n",
+            MIN_CONRON_ACCEPTED_DECLS
+        ),
+        None
+    );
+    assert_eq!(
+        parse_conleche_accepted_declarations(
+            "con-leche: accepted 100 declarations (--verified)\ncon-leche: accepted 200 declarations (--verified)\n",
+            MIN_CONLECHE_ACCEPTED_DECLS
+        ),
+        None
+    );
     // Stubbed/below-floor exit-0 checker output classifies as Error and fails Quorum.
     let stub_conron = parse_conron_accepted_declarations(
         "con-ron: accepted 4 declarations (--verified)\n",
@@ -886,6 +922,11 @@ fn lexer_allows_expression_binders_and_blocks_command_keywords() {
         "import Spec\nnamespace CandidateProof\n@[init foo]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nnamespace CandidateProof\n@[tactic foo]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nnamespace CandidateProof\ninitialize x : Nat := pure 0\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nnotation \"x\" => 1\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nlet prefix := 1\nmacro \"m\" : term => `(1)\nend CandidateProof\n",
+        "import Spec\nprivate notation \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nscoped syntax \"x\" : term\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\nmodule\n",
     ];
     for (idx, src) in blocked_commands.iter().enumerate() {
         let bad = scan_candidate_proof(src, ToolchainTier::TierACore, &[]);
