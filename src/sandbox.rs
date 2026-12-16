@@ -591,56 +591,50 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         p_args
     };
 
-    let (inner_prog, mut inner_args): (PathBuf, Vec<OsString>) = {
-        #[cfg(target_os = "linux")]
-        {
-            let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
-            let p_args = build_prlimit_args(bin);
-            (prlimit_bin, p_args)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            if let Ok(prlimit_bin) = validate_executable_candidate(Path::new("/usr/bin/prlimit")) {
-                let p_args = build_prlimit_args(bin);
-                (prlimit_bin, p_args)
-            } else {
-                (bin.to_path_buf(), Vec::new())
-            }
-        }
-    };
+    // Default `rlimit_nproc` is `None` (caller opt-in) because Lean 4 / Lake worker threads
+    // share the process user's RLIMIT_NPROC quota and a low static cap causes flaky pthread EAGAIN.
+    let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
+    let mut inner_args = build_prlimit_args(bin);
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
     let mut cmd = {
         #[cfg(target_os = "linux")]
         {
-            if policy.sandbox_isolation != SandboxIsolation::RlimitOnly {
+            let mode_opt = match policy.sandbox_isolation {
+                SandboxIsolation::Auto => Some("auto"),
+                SandboxIsolation::Strict => Some("strict"),
+                SandboxIsolation::RlimitOnly => None,
+            };
+            if let Some(mode_str) = mode_opt {
                 let trampoline = resolve_trampoline_exe()?;
                 let mut c = Command::new(&trampoline);
                 c.arg("__sandbox-exec")
                     .arg("--rw")
                     .arg(scratch_dir);
-                if let Some(toolchain_root) = policy.lean_bin.parent().and_then(Path::parent) {
-                    if toolchain_root.exists() {
+                match policy.lean_bin.parent().and_then(Path::parent) {
+                    Some(toolchain_root) if toolchain_root.is_dir() => {
                         c.arg("--ro").arg(toolchain_root);
                     }
+                    _ if policy.sandbox_isolation == SandboxIsolation::Strict => {
+                        return Err(VerifierError::PreflightFailed(
+                            "LANDLOCK_TOOLCHAIN_ROOT_MISSING: toolchain root directory not found"
+                                .into(),
+                        ));
+                    }
+                    _ => {}
                 }
                 for ro in &policy.extra_ro_paths {
                     c.arg("--ro").arg(ro);
                 }
-                let mode_str = match policy.sandbox_isolation {
-                    SandboxIsolation::Auto => "auto",
-                    SandboxIsolation::Strict => "strict",
-                    SandboxIsolation::RlimitOnly => unreachable!(),
-                };
-                c.arg("--mode").arg(mode_str).arg("--").arg(&inner_prog);
+                c.arg("--mode").arg(mode_str).arg("--").arg(&prlimit_bin);
                 c
             } else {
-                Command::new(&inner_prog)
+                Command::new(&prlimit_bin)
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Command::new(&inner_prog)
+            Command::new(&prlimit_bin)
         }
     };
 
