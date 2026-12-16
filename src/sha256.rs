@@ -369,8 +369,12 @@ pub fn write_bytes_atomic_safe(
     })
 }
 
-pub fn sha256_file_safe(path: &Path, max_bytes: u64) -> Result<Box<str>, VerifierError> {
-    let mut file = open_regular_file_safe(path, max_bytes)?;
+/// Streams SHA-256 over an already-opened file descriptor, enforcing `max_bytes`.
+pub fn sha256_opened_file(
+    file: &mut File,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Box<str>, VerifierError> {
     let mut hasher = Sha256Hasher::new();
     let mut chunk = [0_u8; 16 * 1024];
     let mut seen: u64 = 0;
@@ -392,6 +396,11 @@ pub fn sha256_file_safe(path: &Path, max_bytes: u64) -> Result<Box<str>, Verifie
         hasher.update(&chunk[..n]);
     }
     Ok(hasher.finalize_hex())
+}
+
+pub fn sha256_file_safe(path: &Path, max_bytes: u64) -> Result<Box<str>, VerifierError> {
+    let mut file = open_regular_file_safe(path, max_bytes)?;
+    sha256_opened_file(&mut file, path, max_bytes)
 }
 
 /// Generates a 128-bit lowercase hex nonce from `/dev/urandom` (fallback: hashed time + pid).

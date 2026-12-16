@@ -1,13 +1,15 @@
 //! Path-safety, symlink/canonicalization boundary guards, and Unix executable verification.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::VerifierError;
+#[cfg(unix)]
+use crate::sha256::UNIX_SAFE_OPEN_FLAGS;
 
 fn verify_unix_exec_metadata(
     path: &Path,
@@ -58,6 +60,38 @@ fn verify_unix_exec_metadata(
     Ok(())
 }
 
+fn open_verified_exec_fd(
+    canon: &Path,
+    lmeta: &fs::Metadata,
+    require_root: bool,
+) -> Result<File, VerifierError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(UNIX_SAFE_OPEN_FLAGS);
+    }
+    let file = opts.open(canon).map_err(|source| VerifierError::Io {
+        path: canon.to_path_buf(),
+        source,
+    })?;
+    let fd_meta = file.metadata().map_err(|source| VerifierError::Io {
+        path: canon.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    if (lmeta.dev(), lmeta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+        return Err(VerifierError::UnsafeFile {
+            path: canon.to_path_buf(),
+            reason: "executable dev/ino shifted between stat and O_NOFOLLOW open".into(),
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
+    verify_unix_exec_metadata(canon, &fd_meta, require_root)?;
+    Ok(file)
+}
+
 pub(crate) fn validate_executable_candidate(path: &Path) -> Result<PathBuf, VerifierError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(VerifierError::UnsafeFile {
@@ -79,17 +113,13 @@ pub(crate) fn validate_executable_candidate(path: &Path) -> Result<PathBuf, Veri
         path: path.to_path_buf(),
         source,
     })?;
-    let meta = fs::symlink_metadata(&canon).map_err(|source| VerifierError::Io {
-        path: canon.clone(),
-        source,
-    })?;
-    verify_unix_exec_metadata(&canon, &meta, false)?;
+    let _file = open_verified_exec_fd(&canon, &lmeta, false)?;
     Ok(canon)
 }
 
-/// Validates a root-owned system executable (such as `/usr/bin/prlimit`) strictly without symlinks
-/// along any ancestor or leaf component, confirming canonical path parity and non-writable Unix mode.
-pub fn validate_system_root_executable(path: &Path) -> Result<PathBuf, VerifierError> {
+/// Validates and opens a root-owned system executable with `O_NOFOLLOW`, verifying `(dev, ino)`
+/// parity and Unix metadata on the open file descriptor to bind the handle before execution.
+pub fn open_verified_system_root_executable(path: &Path) -> Result<(PathBuf, File), VerifierError> {
     if !path.is_absolute() {
         return Err(VerifierError::UnsafeFile {
             path: path.to_path_buf(),
@@ -106,6 +136,10 @@ pub fn validate_system_root_executable(path: &Path) -> Result<PathBuf, VerifierE
         });
     }
     walk_no_symlink_components(path, "system executable path", false)?;
+    let lmeta = fs::symlink_metadata(path).map_err(|source| VerifierError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let canon = fs::canonicalize(path).map_err(|source| VerifierError::Io {
         path: path.to_path_buf(),
         source,
@@ -116,11 +150,14 @@ pub fn validate_system_root_executable(path: &Path) -> Result<PathBuf, VerifierE
             reason: "system executable path diverges from canonical path".into(),
         });
     }
-    let meta = fs::symlink_metadata(&canon).map_err(|source| VerifierError::Io {
-        path: canon.clone(),
-        source,
-    })?;
-    verify_unix_exec_metadata(&canon, &meta, true)?;
+    let file = open_verified_exec_fd(&canon, &lmeta, true)?;
+    Ok((canon, file))
+}
+
+/// Validates a root-owned system executable (such as `/usr/bin/prlimit`) strictly without symlinks
+/// along any ancestor or leaf component, confirming canonical path parity and non-writable Unix mode.
+pub fn validate_system_root_executable(path: &Path) -> Result<PathBuf, VerifierError> {
+    let (canon, _file) = open_verified_system_root_executable(path)?;
     Ok(canon)
 }
 

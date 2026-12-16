@@ -6,6 +6,8 @@ use std::fs::{self, DirBuilder, File};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -26,7 +28,8 @@ pub use landlock::run_sandbox_trampoline;
 #[cfg(target_os = "linux")]
 use landlock::resolve_trampoline_exe;
 pub use validation::{
-    validate_no_symlink_dir, validate_no_symlink_ro_path, validate_system_root_executable,
+    open_verified_system_root_executable, validate_no_symlink_dir, validate_no_symlink_ro_path,
+    validate_system_root_executable,
 };
 use validation::validate_executable_candidate;
 
@@ -408,14 +411,19 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
     // share the process user's RLIMIT_NPROC quota and a low static cap causes flaky pthread EAGAIN.
     //
     // Security note (`#![forbid(unsafe_code)]`): `fexecve(2)` requires `unsafe` FFI and is forbidden
-    // across this crate; we harden `/usr/bin/prlimit` in safe Rust via `validate_system_root_executable`
-    // (canonical non-symlink path, root-owned `uid == 0`, non-group/world-writable, non-setuid/setgid)
-    // paired with `O_NOFOLLOW` pre/post-execution SHA-256 parity checks.
+    // across this crate; we harden `/usr/bin/prlimit` in safe Rust via `open_verified_system_root_executable`
+    // (`O_NOFOLLOW` open + `(dev, ino)` parity + root-owned `uid == 0`, non-group/world-writable,
+    // non-setuid/setgid check on the fd metadata), SHA-256 verification on that exact open fd
+    // (re-verified inside `__sandbox-exec`), and `/proc/self/fd/<fd>` execution + post-run parity.
     // Note also that `SandboxIsolation::Strict` can never degrade to `RlimitOnly` — it fails closed
     // on non-Linux, exit code 78 (`SANDBOX_PREFLIGHT_EXIT_CODE`), or non-`FullyEnforced` Landlock.
-    let prlimit_bin = validate_system_root_executable(Path::new("/usr/bin/prlimit"))?;
-    let prlimit_sha_pre =
-        crate::sha256::sha256_file_safe(&prlimit_bin, crate::sha256::MAX_TOOLCHAIN_BIN_BYTES)?;
+    let (prlimit_bin, mut prlimit_file) =
+        open_verified_system_root_executable(Path::new("/usr/bin/prlimit"))?;
+    let prlimit_sha_pre = crate::sha256::sha256_opened_file(
+        &mut prlimit_file,
+        &prlimit_bin,
+        crate::sha256::MAX_TOOLCHAIN_BIN_BYTES,
+    )?;
     let mut inner_args = build_prlimit_args(&bin_canon);
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
@@ -428,6 +436,7 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                 SandboxIsolation::RlimitOnly => None,
             };
             if let Some(mode_str) = mode_opt {
+                drop(prlimit_file);
                 let trampoline = validate_executable_candidate(&resolve_trampoline_exe()?)?;
                 let trampoline_sha = crate::sha256::sha256_file_safe(
                     &trampoline,
@@ -454,14 +463,23 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                 for ro in &validated_ro_paths {
                     c.arg("--ro").arg(ro);
                 }
-                c.arg("--mode").arg(mode_str).arg("--").arg(&prlimit_bin);
+                c.arg("--prlimit-sha256")
+                    .arg(prlimit_sha_pre.as_ref())
+                    .arg("--mode")
+                    .arg(mode_str)
+                    .arg("--")
+                    .arg(&prlimit_bin);
                 (c, Some((trampoline, trampoline_sha)))
             } else {
-                (Command::new(&prlimit_bin), None)
+                let proc_fd = format!("/proc/self/fd/{}", prlimit_file.as_raw_fd());
+                let mut c = Command::new(proc_fd);
+                c.arg0(&prlimit_bin);
+                (c, None)
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
+            drop(prlimit_file);
             (Command::new(&prlimit_bin), None)
         }
     };

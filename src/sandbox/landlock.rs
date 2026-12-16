@@ -9,6 +9,8 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::ErrorKind;
 #[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -16,7 +18,7 @@ use std::process::Command;
 
 use crate::error::VerifierError;
 #[cfg(target_os = "linux")]
-use super::{validate_system_root_executable, SANDBOX_PREFLIGHT_EXIT_CODE};
+use super::{open_verified_system_root_executable, SANDBOX_PREFLIGHT_EXIT_CODE};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve_trampoline_exe() -> Result<PathBuf, VerifierError> {
@@ -201,6 +203,7 @@ fn apply_landlock(
 pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
     let mut rw_dirs: Vec<PathBuf> = Vec::new();
     let mut ro_paths: Vec<PathBuf> = Vec::new();
+    let mut expected_prlimit_sha: Option<String> = None;
     let mut strict: Option<bool> = None;
     let mut split_idx: Option<usize> = None;
 
@@ -220,6 +223,13 @@ pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
                     VerifierError::InvalidConfig("missing path after --ro".into())
                 })?;
                 ro_paths.push(PathBuf::from(val));
+            }
+            "--prlimit-sha256" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    VerifierError::InvalidConfig("missing digest after --prlimit-sha256".into())
+                })?;
+                expected_prlimit_sha = Some(val.clone());
             }
             "--mode" => {
                 i += 1;
@@ -266,21 +276,42 @@ pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
 
     #[cfg(target_os = "linux")]
     {
-        let prlimit_checked = match validate_system_root_executable(Path::new(&cmd_slice[0])) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("sandbox preflight failed: {err}");
-                return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
-            }
-        };
         if let Err(err) = apply_landlock(&rw_dirs, &ro_paths, strict_mode) {
             eprintln!("sandbox preflight failed: {err}");
             return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
         }
+        let (prlimit_checked, mut prlimit_file) =
+            match open_verified_system_root_executable(Path::new(&cmd_slice[0])) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("sandbox preflight failed: {err}");
+                    return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
+                }
+            };
+        if let Some(expected_sha) = expected_prlimit_sha {
+            let actual_sha = match crate::sha256::sha256_opened_file(
+                &mut prlimit_file,
+                &prlimit_checked,
+                crate::sha256::MAX_TOOLCHAIN_BIN_BYTES,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("sandbox preflight failed: {err}");
+                    return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
+                }
+            };
+            if actual_sha.as_ref() != expected_sha {
+                eprintln!("sandbox preflight failed: PRLIMIT_TRAMPOLINE_SHA_MISMATCH");
+                return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
+            }
+        }
         // NOTE (`#![forbid(unsafe_code)]`): `fexecve(2)` / `execveat(2)` on an open fd requires
-        // `unsafe` FFI and is barred by crate policy; `validate_system_root_executable` + parent
-        // pre/post SHA-256 parity checks close TOCTOU substitution in pure safe Rust.
-        let mut cmd = Command::new(&prlimit_checked);
+        // `unsafe` FFI and is barred by crate policy. Binding the `O_NOFOLLOW`-opened,
+        // SHA-256-verified fd via `/proc/self/fd/<fd>` with `.arg0(&prlimit_checked)` ensures
+        // the kernel opens the pinned inode directly without a path-based TOCTOU race.
+        let proc_fd_path = format!("/proc/self/fd/{}", prlimit_file.as_raw_fd());
+        let mut cmd = Command::new(&proc_fd_path);
+        cmd.arg0(&prlimit_checked);
         cmd.args(&cmd_slice[1..]);
         let err = cmd.exec();
         Err(VerifierError::Io {
@@ -291,7 +322,7 @@ pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (rw_dirs, ro_paths, strict_mode, cmd_slice);
+        let _ = (rw_dirs, ro_paths, expected_prlimit_sha, strict_mode, cmd_slice);
         Err(VerifierError::PreflightFailed(
             "__sandbox-exec requires Linux Landlock".into(),
         ))
