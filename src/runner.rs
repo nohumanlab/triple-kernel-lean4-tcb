@@ -26,7 +26,7 @@ use crate::sha256::{
     MAX_SPEC_OR_MANIFEST_BYTES, MAX_TOOLCHAIN_BIN_BYTES,
 };
 use crate::triple_kernel::{
-    run_triple_kernel_on_scratch_with_zero_trust, KernelPolicy, TripleKernelReport,
+    run_triple_kernel_on_scratch, KernelPolicy, TripleKernelReport, ZeroTrustReplayStatus,
 };
 
 pub const MIN_JOBS: usize = 1;
@@ -475,13 +475,18 @@ fn verify_candidate_inner(
 
     let mut triple_report: Option<TripleKernelReport> = None;
     if enable_multi_kernel {
-        let tk = run_triple_kernel_on_scratch_with_zero_trust(
+        let zt_status = if zero_trust_passed {
+            ZeroTrustReplayStatus::Verified
+        } else {
+            ZeroTrustReplayStatus::Unverified
+        };
+        let tk = run_triple_kernel_on_scratch(
             &scratch.path,
             "VerifyHarness",
             &checked_ident,
             EXPECTED_TARGET_TYPE_CONST,
             ov.axiom_profile,
-            zero_trust_passed,
+            zt_status,
             &policy,
             &cfg.extra_forbidden_markers,
         )?;
@@ -562,7 +567,13 @@ where
                     *guard += 1;
                     cur
                 };
-                let res = f(&items[idx]);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&items[idx])))
+                    .unwrap_or_else(|_| {
+                        Err(VerifierError::PreflightFailed(
+                            "WORKER_POOL_PANIC: worker thread panicked during bounded pool execution"
+                                .into(),
+                        ))
+                    });
                 let mut slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Some(res);
             });
@@ -698,5 +709,14 @@ mod tests {
         let out = run_bounded_pool(&items, 4, |&x| Ok(x * 10 + 1)).unwrap();
         let expected: Vec<usize> = (0..16).map(|x| x * 10 + 1).collect();
         assert_eq!(out, expected);
+
+        let err = run_bounded_pool(&items, 4, |&x| {
+            if x == 7 {
+                panic!("synthetic worker panic");
+            }
+            Ok(x)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("WORKER_POOL_PANIC"));
     }
 }

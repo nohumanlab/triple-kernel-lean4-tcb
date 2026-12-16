@@ -270,10 +270,13 @@ pub fn scan_candidate_proof(
                         format!("STATIC_GUILLEMET_BLOCK: guillemet '«{raw}»' forbidden").into(),
                     );
                 }
+                let mut has_dot = false;
                 for seg in raw.split('.') {
+                    if seg.len() != raw.len() {
+                        has_dot = true;
+                    }
                     let clean_seg = seg.trim_end_matches('!');
-                    if ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&seg)
-                        || ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&clean_seg)
+                    if ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&clean_seg)
                         || (matches!(clean_seg, "panic" | "unreachable") && seg.ends_with('!'))
                     {
                         reasons.push(
@@ -281,10 +284,9 @@ pub fn scan_candidate_proof(
                         );
                     }
                 }
-                if !raw.contains('.') {
+                if !has_dot {
                     let clean_raw = raw.trim_end_matches('!');
-                    if (COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&raw.as_ref())
-                        || COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_raw))
+                    if COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_raw)
                         && !is_expression_or_binder_context(&tokens, idx, paren_depth)
                     {
                         reasons.push(

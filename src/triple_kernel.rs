@@ -240,47 +240,38 @@ fn resolve_toolchain_bins(policy: &SandboxPolicy) -> Result<ToolchainBins<'_>, V
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroTrustReplayStatus {
+    Verified,
+    Unverified,
+}
+
+impl ZeroTrustReplayStatus {
+    #[must_use]
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
 struct TripleKernelTarget<'a> {
     module_name: &'a str,
     export_target: &'a str,
     expected_type_const: &'a str,
     axiom_profile: AxiomProfile,
-    lean_zero_trust_passed: bool,
+    zero_trust_status: ZeroTrustReplayStatus,
 }
 
 /// Runs `leanexport` + strict typed NDJSON audit + `con-ron` + `nanoda_bin` (plus optional
 /// `con-leche` when `policy.enable_quad_kernel` is set) directly on pre-compiled `.olean`
 /// artifacts in `scratch_dir`, with pre/post SHA-256 parity across all executed binaries.
+#[allow(clippy::too_many_arguments)]
 pub fn run_triple_kernel_on_scratch(
     scratch_dir: &Path,
     module_name: &str,
     export_target: &str,
     expected_type_const: &str,
     axiom_profile: AxiomProfile,
-    policy: &SandboxPolicy,
-    extra_forbidden_markers: &[Box<str>],
-) -> Result<TripleKernelReport, VerifierError> {
-    run_triple_kernel_on_scratch_with_zero_trust(
-        scratch_dir,
-        module_name,
-        export_target,
-        expected_type_const,
-        axiom_profile,
-        true,
-        policy,
-        extra_forbidden_markers,
-    )
-}
-
-/// Variant of `run_triple_kernel_on_scratch` receiving the explicit Stage 5 `lean --trust=0` pass flag.
-#[allow(clippy::too_many_arguments)]
-pub fn run_triple_kernel_on_scratch_with_zero_trust(
-    scratch_dir: &Path,
-    module_name: &str,
-    export_target: &str,
-    expected_type_const: &str,
-    axiom_profile: AxiomProfile,
-    lean_zero_trust_passed: bool,
+    zero_trust_status: ZeroTrustReplayStatus,
     policy: &SandboxPolicy,
     extra_forbidden_markers: &[Box<str>],
 ) -> Result<TripleKernelReport, VerifierError> {
@@ -290,7 +281,7 @@ pub fn run_triple_kernel_on_scratch_with_zero_trust(
         export_target,
         expected_type_const,
         axiom_profile,
-        lean_zero_trust_passed,
+        zero_trust_status,
     };
     run_triple_kernel_with_bins(&bins, scratch_dir, &target, policy, extra_forbidden_markers)
 }
@@ -506,13 +497,13 @@ fn run_triple_kernel_with_bins(
     }
     let passed = evaluate_kernel_policy(
         policy.kernel_policy,
-        target.lean_zero_trust_passed,
+        target.zero_trust_status.is_verified(),
         &verdicts,
     );
 
     let combined_reason = if passed {
         None
-    } else if !target.lean_zero_trust_passed {
+    } else if !target.zero_trust_status.is_verified() {
         Some("LEAN_ZERO_TRUST_REQUIRED: lean --trust=0 prerequisite did not pass".into())
     } else {
         let mut parts: Vec<String> = Vec::new();
@@ -643,7 +634,7 @@ pub fn run_triple_kernel_audit(
         export_target,
         expected_type_const: EXPECTED_TARGET_TYPE_CONST,
         axiom_profile,
-        lean_zero_trust_passed: true,
+        zero_trust_status: ZeroTrustReplayStatus::Verified,
     };
     run_triple_kernel_with_bins(&bins, &scratch.path, &target, &audit_policy, extra_forbidden_markers)
 }
