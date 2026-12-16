@@ -349,21 +349,13 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
     fs::write(&allowed_file, "inside_ok\n")?;
     fs::write(&sibling_file, "outside_secret\n")?;
 
-    let policy = SandboxPolicy {
-        lean_bin: Path::new("/usr/bin/env").to_path_buf(),
-        max_heartbeats: 200_000,
-        max_rec_depth: 1_000,
-        lean_mem_mb: 1_024,
-        lean_threads: 1,
-        serialize_workers: false,
-        rlimit_as_bytes: 2 * 1024 * 1024 * 1024,
-        rlimit_fsize_bytes: 16 * 1024 * 1024,
-        rlimit_nofile: 128,
-        rlimit_nproc: None,
-        sandbox_isolation: SandboxIsolation::Strict,
-        extra_ro_paths: Vec::new(),
-        timeout_ms: 5_000,
-    };
+    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    policy.serialize_workers = false;
+    policy.rlimit_as_bytes = 2 * 1024 * 1024 * 1024;
+    policy.rlimit_fsize_bytes = 16 * 1024 * 1024;
+    policy.rlimit_nofile = 128;
+    policy.sandbox_isolation = SandboxIsolation::Strict;
+    policy.timeout_ms = 5_000;
 
     let ok_res = run_sandboxed_bin(
         Path::new("/bin/cat"),

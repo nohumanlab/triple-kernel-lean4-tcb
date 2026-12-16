@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::VerifierError;
-use crate::harness::AxiomProfile;
+use crate::harness::{AxiomProfile, EXPECTED_TARGET_TYPE_CONST};
 use crate::sandbox::{run_sandboxed_bin, sanitize_diagnostics, SandboxPolicy, ScratchDirGuard};
 use crate::sha256::{sha256_file_safe, MAX_TOOLCHAIN_BIN_BYTES};
 #[cfg(unix)]
@@ -135,7 +135,7 @@ pub fn audit_ndjson_export_stream(
     audit_ndjson_export_stream_typed(
         export_path,
         target_decl,
-        Some("Spec.TargetStatement"),
+        Some(EXPECTED_TARGET_TYPE_CONST),
         axiom_profile,
         max_name_heap_bytes,
     )
@@ -641,7 +641,7 @@ pub fn run_triple_kernel_audit(
         &scratch.path,
         "ParanoidHarness",
         export_target,
-        "Spec.TargetStatement",
+        EXPECTED_TARGET_TYPE_CONST,
         axiom_profile,
         policy,
         extra_forbidden_markers,

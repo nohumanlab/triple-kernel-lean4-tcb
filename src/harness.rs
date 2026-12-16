@@ -8,6 +8,7 @@ use crate::tokenizer::{tokenize_lean4, LexToken};
 pub const HARNESS_CHECKED_PREFIX: &str = "_nhl_checked_";
 pub const HARNESS_WITNESS_PREFIX: &str = "_nhl_witness_";
 pub const HARNESS_REFUTED_PREFIX: &str = "_nhl_refuted_";
+pub const EXPECTED_TARGET_TYPE_CONST: &str = "Spec.TargetStatement";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WitnessValidBinding {
@@ -95,7 +96,7 @@ pub fn build_verify_harness_with_witness_mode(
 
     let mut extra_class_b = String::new();
     let mut bind_checked =
-        format!("theorem {ident} : Spec.TargetStatement := @CandidateProof.solution\n");
+        format!("theorem {ident} : {EXPECTED_TARGET_TYPE_CONST} := @CandidateProof.solution\n");
     if let Some(w) = class_b_witness {
         let elems = w
             .iter()
@@ -111,7 +112,7 @@ pub fn build_verify_harness_with_witness_mode(
              theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := {valid_rhs}\n"
         );
         bind_checked = format!(
-            "theorem {ident} : Spec.TargetStatement :=\n\
+            "theorem {ident} : {EXPECTED_TARGET_TYPE_CONST} :=\n\
              \x20 And.left (And.intro (@CandidateProof.solution) (And.intro {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} {HARNESS_WITNESS_PREFIX}valid_{clean_nonce}))\n"
         );
     }
@@ -169,7 +170,7 @@ pub fn parse_and_validate_axioms(
     checked_ident: &str,
     profile: AxiomProfile,
 ) -> AxiomAuditReport {
-    let expected = [format!("theorem {checked_ident} : Spec.TargetStatement :=")];
+    let expected = [format!("theorem {checked_ident} : {EXPECTED_TARGET_TYPE_CONST} :=")];
     parse_and_validate_axioms_with_headers(stdout, checked_ident, &expected, profile)
 }
 

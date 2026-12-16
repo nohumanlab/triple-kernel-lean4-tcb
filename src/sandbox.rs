@@ -26,6 +26,14 @@ pub const MIN_RLIMIT_NOFILE: u64 = 64;
 pub const MAX_RLIMIT_NOFILE: u64 = 4_096;
 pub const MIN_TIMEOUT_MS: u64 = 250;
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_MAX_HEARTBEATS: u64 = 200_000;
+pub const DEFAULT_MAX_REC_DEPTH: u32 = 1_000;
+pub const DEFAULT_LEAN_MEM_MB: u32 = 1_024;
+pub const DEFAULT_RLIMIT_AS_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const DEFAULT_RLIMIT_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_RLIMIT_NOFILE: u64 = 256;
+pub const DEFAULT_TIMEOUT_MS: u64 = 20_000;
+pub const SANDBOX_PREFLIGHT_EXIT_CODE: u8 = 78;
 
 static GLOBAL_TOOLCHAIN_SERIALIZER: Mutex<()> = Mutex::new(());
 
@@ -70,6 +78,27 @@ pub struct SandboxPolicy {
     pub sandbox_isolation: SandboxIsolation,
     pub extra_ro_paths: Vec<PathBuf>,
     pub timeout_ms: u64,
+}
+
+impl SandboxPolicy {
+    #[must_use]
+    pub fn with_lean_bin(lean_bin: PathBuf) -> Self {
+        Self {
+            lean_bin,
+            max_heartbeats: DEFAULT_MAX_HEARTBEATS,
+            max_rec_depth: DEFAULT_MAX_REC_DEPTH,
+            lean_mem_mb: DEFAULT_LEAN_MEM_MB,
+            lean_threads: 1,
+            serialize_workers: true,
+            rlimit_as_bytes: DEFAULT_RLIMIT_AS_BYTES,
+            rlimit_fsize_bytes: DEFAULT_RLIMIT_FSIZE_BYTES,
+            rlimit_nofile: DEFAULT_RLIMIT_NOFILE,
+            rlimit_nproc: None,
+            sandbox_isolation: SandboxIsolation::Auto,
+            extra_ro_paths: Vec::new(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }
+    }
 }
 
 /// Resolves the `lean` executable portably without hardcoded host usernames:
@@ -492,7 +521,10 @@ pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
 
     #[cfg(target_os = "linux")]
     {
-        apply_landlock(&rw_dirs, &ro_paths, strict_mode)?;
+        if let Err(err) = apply_landlock(&rw_dirs, &ro_paths, strict_mode) {
+            eprintln!("sandbox preflight failed: {err}");
+            return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
+        }
         let mut cmd = Command::new(&cmd_slice[0]);
         cmd.args(&cmd_slice[1..]);
         let err = cmd.exec();
@@ -677,13 +709,14 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
 
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+    let exit_code = exit_status.and_then(|s| s.code());
     if policy.sandbox_isolation == SandboxIsolation::Strict
-        && stderr.trim_start().starts_with("error: Preflight check failed: LANDLOCK_")
+        && exit_code == Some(i32::from(SANDBOX_PREFLIGHT_EXIT_CODE))
     {
         return Err(VerifierError::PreflightFailed(stderr.trim().into()));
     }
     Ok(CmdResult {
-        exit_code: exit_status.and_then(|s| s.code()),
+        exit_code,
         timed_out,
         stdout,
         stderr,
