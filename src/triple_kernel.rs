@@ -392,6 +392,13 @@ fn resolve_toolchain_bins(policy: &SandboxPolicy) -> Result<ToolchainBins<'_>, V
     })
 }
 
+struct TripleKernelTarget<'a> {
+    module_name: &'a str,
+    export_target: &'a str,
+    expected_type_const: &'a str,
+    axiom_profile: AxiomProfile,
+}
+
 /// Runs `leanexport` + strict typed NDJSON audit + `con-ron` + `nanoda_bin` directly on
 /// pre-compiled `.olean` artifacts in `scratch_dir`, with pre/post SHA-256 parity across
 /// `lean`, `leanexport`, `con-ron`, and `nanoda_bin`.
@@ -405,26 +412,19 @@ pub fn run_triple_kernel_on_scratch(
     extra_forbidden_markers: &[Box<str>],
 ) -> Result<TripleKernelReport, VerifierError> {
     let bins = resolve_toolchain_bins(policy)?;
-    run_triple_kernel_with_bins(
-        &bins,
-        scratch_dir,
+    let target = TripleKernelTarget {
         module_name,
         export_target,
         expected_type_const,
         axiom_profile,
-        policy,
-        extra_forbidden_markers,
-    )
+    };
+    run_triple_kernel_with_bins(&bins, scratch_dir, &target, policy, extra_forbidden_markers)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_triple_kernel_with_bins(
     bins: &ToolchainBins<'_>,
     scratch_dir: &Path,
-    module_name: &str,
-    export_target: &str,
-    expected_type_const: &str,
-    axiom_profile: AxiomProfile,
+    target: &TripleKernelTarget<'_>,
     policy: &SandboxPolicy,
     extra_forbidden_markers: &[Box<str>],
 ) -> Result<TripleKernelReport, VerifierError> {
@@ -437,7 +437,7 @@ fn run_triple_kernel_with_bins(
 
     let export_p = scratch_dir.join("export.ndjson");
     let out_file = create_private_file(&export_p)?;
-    let exp_args = [module_name, "--", export_target];
+    let exp_args = [target.module_name, "--", target.export_target];
     let exp_res = run_sandboxed_bin(
         &bins.leanexport_bin,
         &exp_args,
@@ -468,9 +468,9 @@ fn run_triple_kernel_with_bins(
     let export_sha = sha256_file_safe(&export_p, policy.rlimit_fsize_bytes)?;
     let (target_present, axioms_found) = match audit_ndjson_export_stream_typed(
         &export_p,
-        export_target,
-        Some(expected_type_const),
-        axiom_profile,
+        target.export_target,
+        Some(target.expected_type_const),
+        target.axiom_profile,
         DEFAULT_MAX_NAME_HEAP_BYTES,
     ) {
         Ok(res) => res,
@@ -509,7 +509,7 @@ fn run_triple_kernel_with_bins(
     let cfg_json = serde_json::json!({
         "export_file_path": "export.ndjson",
         "use_stdin": false,
-        "permitted_axioms": axiom_profile.allowed_axioms(),
+        "permitted_axioms": target.axiom_profile.allowed_axioms(),
         "unpermitted_axiom_hard_error": true,
         "nat_extension": true,
         "string_extension": true,
@@ -649,14 +649,11 @@ pub fn run_triple_kernel_audit(
         }
     }
 
-    run_triple_kernel_with_bins(
-        &bins,
-        &scratch.path,
-        "ParanoidHarness",
+    let target = TripleKernelTarget {
+        module_name: "ParanoidHarness",
         export_target,
-        EXPECTED_TARGET_TYPE_CONST,
+        expected_type_const: EXPECTED_TARGET_TYPE_CONST,
         axiom_profile,
-        &audit_policy,
-        extra_forbidden_markers,
-    )
+    };
+    run_triple_kernel_with_bins(&bins, &scratch.path, &target, &audit_policy, extra_forbidden_markers)
 }

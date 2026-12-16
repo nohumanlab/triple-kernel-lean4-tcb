@@ -448,6 +448,12 @@ fn apply_landlock(
             .into(),
         ));
     }
+    if !strict && status.ruleset == RulesetStatus::NotEnforced {
+        eprintln!(
+            "[sandbox] warning: Landlock Auto downgraded to {:?} (no_new_privs={})",
+            status.ruleset, status.no_new_privs
+        );
+    }
     Ok(())
 }
 
@@ -594,6 +600,7 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
     // Default `rlimit_nproc` is `None` (caller opt-in) because Lean 4 / Lake worker threads
     // share the process user's RLIMIT_NPROC quota and a low static cap causes flaky pthread EAGAIN.
     let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
+    let _ = crate::sha256::sha256_file_safe(&prlimit_bin, crate::sha256::MAX_TOOLCHAIN_BIN_BYTES)?;
     let mut inner_args = build_prlimit_args(bin);
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
@@ -611,18 +618,18 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                 c.arg("__sandbox-exec")
                     .arg("--rw")
                     .arg(scratch_dir);
-                match policy.lean_bin.parent().and_then(Path::parent) {
-                    Some(toolchain_root) if toolchain_root.is_dir() => {
-                        c.arg("--ro").arg(toolchain_root);
-                    }
-                    _ if policy.sandbox_isolation == SandboxIsolation::Strict => {
-                        return Err(VerifierError::PreflightFailed(
+                let toolchain_root = policy
+                    .lean_bin
+                    .parent()
+                    .and_then(Path::parent)
+                    .filter(|p| p.is_dir())
+                    .ok_or_else(|| {
+                        VerifierError::PreflightFailed(
                             "LANDLOCK_TOOLCHAIN_ROOT_MISSING: toolchain root directory not found"
                                 .into(),
-                        ));
-                    }
-                    _ => {}
-                }
+                        )
+                    })?;
+                c.arg("--ro").arg(toolchain_root);
                 for ro in &policy.extra_ro_paths {
                     c.arg("--ro").arg(ro);
                 }
