@@ -30,20 +30,25 @@ pub const MAX_TRACKED_CONST_EXPRS: usize = 2_000_000;
 pub const MAX_COMPILE_EXCERPT_BYTES: usize = 320;
 pub const MAX_COMPILE_DIAG_BYTES: usize = 512;
 
-fn parse_prefixed_accepted_declarations(
+fn parse_checker_decl_count(
     output: &str,
     prefix: &str,
     suffix: &str,
+    exact_suffix: bool,
     min_decls: u64,
 ) -> Option<u64> {
     for line in output.lines() {
-        if let Some(rest) = line.trim().strip_prefix(prefix) {
-            if let Some(num_part) = rest.strip_suffix(suffix) {
-                if let Ok(n) = num_part.trim().parse::<u64>() {
-                    if n >= min_decls {
-                        return Some(n);
-                    }
-                }
+        let Some(rest) = line.trim().strip_prefix(prefix) else {
+            continue;
+        };
+        let num_part = if exact_suffix {
+            rest.strip_suffix(suffix)
+        } else {
+            rest.split_once(suffix).map(|(n, _)| n)
+        };
+        if let Some(Ok(n)) = num_part.map(|s| s.trim().parse::<u64>()) {
+            if n >= min_decls {
+                return Some(n);
             }
         }
     }
@@ -52,40 +57,35 @@ fn parse_prefixed_accepted_declarations(
 
 #[must_use]
 pub fn parse_conron_accepted_declarations(output: &str, min_decls: u64) -> Option<u64> {
-    parse_prefixed_accepted_declarations(
+    parse_checker_decl_count(
         output,
         "con-ron: accepted ",
         " declarations (--verified)",
+        true,
         min_decls,
     )
 }
 
 #[must_use]
 pub fn parse_conleche_accepted_declarations(output: &str, min_decls: u64) -> Option<u64> {
-    parse_prefixed_accepted_declarations(
+    parse_checker_decl_count(
         output,
         "con-leche: accepted ",
         " declarations (--verified)",
+        true,
         min_decls,
     )
 }
 
 #[must_use]
 pub fn parse_nanoda_checked_declarations(output: &str, min_decls: u64) -> Option<u64> {
-    for line in output.lines() {
-        if let Some(rest) = line.trim().strip_prefix("Checked ") {
-            if let Some((num_part, _)) =
-                rest.split_once(" declarations with no typechecker errors")
-            {
-                if let Ok(n) = num_part.trim().parse::<u64>() {
-                    if n >= min_decls {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-    }
-    None
+    parse_checker_decl_count(
+        output,
+        "Checked ",
+        " declarations with no typechecker errors",
+        false,
+        min_decls,
+    )
 }
 
 /// `(target_decl_present, axioms_found)` returned by streaming NDJSON audit.
