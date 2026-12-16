@@ -287,7 +287,12 @@ pub fn scan_candidate_proof(
                         format!("STATIC_GUILLEMET_BLOCK: guillemet '«{raw}»' forbidden").into(),
                     );
                 }
+                let mut has_empty_seg = false;
                 for seg in raw.split('.') {
+                    if seg.is_empty() {
+                        has_empty_seg = true;
+                        continue;
+                    }
                     let clean_seg = seg.trim_end_matches('!');
                     if ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&clean_seg)
                         || (matches!(clean_seg, "panic" | "unreachable") && seg.ends_with('!'))
@@ -297,7 +302,7 @@ pub fn scan_candidate_proof(
                         );
                     }
                 }
-                if raw.split('.').any(str::is_empty) {
+                if has_empty_seg {
                     reasons.push(
                         format!("STATIC_MALFORMED_IDENT: empty segment in identifier '{raw}'")
                             .into(),

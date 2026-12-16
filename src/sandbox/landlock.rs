@@ -116,36 +116,41 @@ fn apply_landlock(
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC);
 
-    for p in ro_paths {
+    let open_pinned = |p: &Path, tag: &str, missing_ok: bool| -> Result<Option<(std::fs::File, fs::Metadata)>, VerifierError> {
         let fd = match nofollow_opts.open(p) {
             Ok(fd) => fd,
+            Err(e) if missing_ok && e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if strict {
-                    return Err(VerifierError::PreflightFailed(
-                        format!("LANDLOCK_RO_MISSING: {}", p.display()).into(),
-                    ));
-                }
-                continue;
+                return Err(VerifierError::PreflightFailed(
+                    format!("LANDLOCK_{tag}_MISSING: {}", p.display()).into(),
+                ));
             }
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                 return Err(VerifierError::PreflightFailed(
-                    format!("LANDLOCK_RO_SYMLINK_FORBIDDEN: {}", p.display()).into(),
+                    format!("LANDLOCK_{tag}_SYMLINK_FORBIDDEN: {}", p.display()).into(),
                 ));
             }
             Err(e) => {
                 return Err(VerifierError::PreflightFailed(
-                    format!("LANDLOCK_RO_FD({}): {e}", p.display()).into(),
+                    format!("LANDLOCK_{tag}_FD({}): {e}", p.display()).into(),
                 ));
             }
         };
         let fmeta = fd.metadata().map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_RO_STAT({}): {e}", p.display()).into())
+            VerifierError::PreflightFailed(format!("LANDLOCK_{tag}_STAT({}): {e}", p.display()).into())
         })?;
         if fmeta.file_type().is_symlink() {
             return Err(VerifierError::PreflightFailed(
-                format!("LANDLOCK_RO_SYMLINK_FORBIDDEN: {}", p.display()).into(),
+                format!("LANDLOCK_{tag}_SYMLINK_FORBIDDEN: {}", p.display()).into(),
             ));
         }
+        Ok(Some((fd, fmeta)))
+    };
+
+    for p in ro_paths {
+        let Some((fd, fmeta)) = open_pinned(p, "RO", !strict)? else {
+            continue;
+        };
         let access = if fmeta.is_dir() {
             AccessFs::from_read(abi)
         } else {
@@ -157,23 +162,10 @@ fn apply_landlock(
     }
 
     for dir in rw_dirs {
-        let fd = nofollow_opts.open(dir).map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                VerifierError::PreflightFailed(
-                    format!("LANDLOCK_RW_SYMLINK_FORBIDDEN: {}", dir.display()).into(),
-                )
-            } else {
-                VerifierError::PreflightFailed(
-                    format!("LANDLOCK_RW_FD({}): {e}", dir.display()).into(),
-                )
-            }
-        })?;
-        let fmeta = fd.metadata().map_err(|e| {
-            VerifierError::PreflightFailed(
-                format!("LANDLOCK_RW_STAT({}): {e}", dir.display()).into(),
-            )
-        })?;
-        if fmeta.file_type().is_symlink() || !fmeta.is_dir() {
+        let Some((fd, fmeta)) = open_pinned(dir, "RW", false)? else {
+            continue;
+        };
+        if !fmeta.is_dir() {
             return Err(VerifierError::PreflightFailed(
                 format!("LANDLOCK_RW_SYMLINK_FORBIDDEN: {}", dir.display()).into(),
             ));
