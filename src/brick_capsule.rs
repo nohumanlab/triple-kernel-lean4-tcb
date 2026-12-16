@@ -275,7 +275,7 @@ pub fn compile_brick(req: &CompileBrickRequest) -> Result<SynapseBrickCapsule, V
         let mode = if multi_kernel_enabled {
             if !rep.triple_kernel_report.as_ref().is_some_and(|tk| tk.passed) {
                 return Err(VerifierError::PreflightFailed(
-                    "TRIPLE_KERNEL_REQUIRED: multi-kernel report missing or failed".into(),
+                    "MULTI_KERNEL_REQUIRED: multi-kernel report missing or failed".into(),
                 ));
             }
             ProofGateMode::TripleKernelVerified

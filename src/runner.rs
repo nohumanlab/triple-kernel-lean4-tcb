@@ -216,7 +216,7 @@ fn make_sandbox_policy(
     ov: RunOverrides,
 ) -> Result<SandboxPolicy, VerifierError> {
     let lean_bin = resolve_lean_binary(cfg.lean_bin.as_deref())?;
-    let _ = validate_lean_paths(&cfg.lean_paths)?;
+    let lean_paths = validate_lean_paths(&cfg.lean_paths)?;
     let effective_jobs = cfg.jobs.clamp(MIN_JOBS, MAX_JOBS);
     let policy = SandboxPolicy {
         lean_bin,
@@ -231,7 +231,7 @@ fn make_sandbox_policy(
         rlimit_nproc: cfg.rlimit_nproc,
         sandbox_isolation: cfg.sandbox_isolation,
         extra_ro_paths: cfg.extra_ro_paths.clone(),
-        lean_paths: cfg.lean_paths.clone(),
+        lean_paths,
         leanexport_bin: cfg.leanexport_bin.clone(),
         conron_bin: cfg.conron_bin.clone(),
         nanoda_bin: cfg.nanoda_bin.clone(),
