@@ -11,7 +11,9 @@ use triple_kernel_lean4_tcb::harness::{
     parse_and_validate_axioms, AxiomProfile, WitnessValidBinding,
 };
 use triple_kernel_lean4_tcb::lexer::{scan_candidate_proof, ToolchainTier};
-use triple_kernel_lean4_tcb::sandbox::{run_sandboxed_bin, SandboxIsolation, SandboxPolicy};
+use triple_kernel_lean4_tcb::sandbox::{
+    run_sandbox_trampoline, run_sandboxed_bin, SandboxIsolation, SandboxPolicy,
+};
 use triple_kernel_lean4_tcb::sha256::{open_regular_file_safe, sha256_hex};
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
 use triple_kernel_lean4_tcb::tokenizer::{
@@ -381,6 +383,58 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
         denied_res.stderr.contains("Permission denied"),
         "expected Permission denied, got stderr: {}",
         denied_res.stderr
+    );
+
+    // Extra RO path allows read, blocks write, and missing extra RO path fails closed via exit code 78.
+    let mut ro_policy = policy.clone();
+    ro_policy.extra_ro_paths.push(sibling_file.clone());
+    let ro_read = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[sibling_file.as_os_str()],
+        Path::new("/bin"),
+        scratch_td.path(),
+        &ro_policy,
+        None,
+    )?;
+    assert_eq!(ro_read.exit_code, Some(0), "stderr: {}", ro_read.stderr);
+    assert_eq!(ro_read.stdout, "outside_secret\n");
+
+    let ro_write_denied = run_sandboxed_bin(
+        Path::new("/usr/bin/tee"),
+        &[sibling_file.as_os_str()],
+        Path::new("/usr/bin"),
+        scratch_td.path(),
+        &ro_policy,
+        None,
+    )?;
+    assert_ne!(ro_write_denied.exit_code, Some(0));
+    assert!(
+        ro_write_denied.stderr.contains("Permission denied"),
+        "expected Permission denied on RO write, got stderr: {}",
+        ro_write_denied.stderr
+    );
+
+    let mut missing_ro_policy = policy;
+    missing_ro_policy
+        .extra_ro_paths
+        .push(outside_td.path().join("does_not_exist.txt"));
+    let preflight_err = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[allowed_file.as_os_str()],
+        Path::new("/bin"),
+        scratch_td.path(),
+        &missing_ro_policy,
+        None,
+    )
+    .unwrap_err();
+    assert!(preflight_err.to_string().contains("LANDLOCK_RO_MISSING"));
+
+    // Trampoline argument validation covers missing flags cleanly.
+    assert!(run_sandbox_trampoline(&[]).is_err());
+    assert!(run_sandbox_trampoline(&["--rw".into(), "/tmp".into()]).is_err());
+    assert!(
+        run_sandbox_trampoline(&["--rw".into(), "/tmp".into(), "--mode".into(), "strict".into()])
+            .is_err()
     );
     Ok(())
 }

@@ -13,7 +13,9 @@ use serde_json::Value;
 
 use crate::error::VerifierError;
 use crate::harness::{AxiomProfile, EXPECTED_TARGET_TYPE_CONST};
-use crate::sandbox::{run_sandboxed_bin, sanitize_diagnostics, SandboxPolicy, ScratchDirGuard};
+use crate::sandbox::{
+    base_lean_flags, run_sandboxed_bin, sanitize_diagnostics, SandboxPolicy, ScratchDirGuard,
+};
 use crate::sha256::{sha256_file_safe, MAX_TOOLCHAIN_BIN_BYTES};
 #[cfg(unix)]
 use crate::sha256::UNIX_SAFE_OPEN_FLAGS;
@@ -402,8 +404,31 @@ pub fn run_triple_kernel_on_scratch(
     policy: &SandboxPolicy,
     extra_forbidden_markers: &[Box<str>],
 ) -> Result<TripleKernelReport, VerifierError> {
-    let t0 = Instant::now();
     let bins = resolve_toolchain_bins(policy)?;
+    run_triple_kernel_with_bins(
+        &bins,
+        scratch_dir,
+        module_name,
+        export_target,
+        expected_type_const,
+        axiom_profile,
+        policy,
+        extra_forbidden_markers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_triple_kernel_with_bins(
+    bins: &ToolchainBins<'_>,
+    scratch_dir: &Path,
+    module_name: &str,
+    export_target: &str,
+    expected_type_const: &str,
+    axiom_profile: AxiomProfile,
+    policy: &SandboxPolicy,
+    extra_forbidden_markers: &[Box<str>],
+) -> Result<TripleKernelReport, VerifierError> {
+    let t0 = Instant::now();
 
     let lean_sha_pre = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
     let export_bin_sha_pre = sha256_file_safe(&bins.leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
@@ -561,8 +586,8 @@ pub fn run_triple_kernel_on_scratch(
     })
 }
 
-/// Runs `lean --trust=0` + `leanexport` + NDJSON audit + `con-ron` + `nanoda_bin`
-/// with pre/post binary SHA-256 verification across all 4 toolchain binaries.
+/// Compiles `spec_src`, `candidate_src`, and a standalone `ParanoidHarness` in an ephemeral
+/// scratch directory, then delegates to `run_triple_kernel_with_bins`.
 pub fn run_triple_kernel_audit(
     spec_src: &str,
     candidate_src: &str,
@@ -576,9 +601,11 @@ pub fn run_triple_kernel_audit(
     let nanoda_sha_pre = sha256_file_safe(&bins.nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
 
     let scratch = ScratchDirGuard::create_secure()?;
-    let harness_src = "import Spec\nimport CandidateProof\nnamespace ParanoidHarness\n\
-        theorem goal_checked : Spec.TargetStatement := @CandidateProof.solution\n\
-        end ParanoidHarness\n";
+    let harness_src = format!(
+        "import Spec\nimport CandidateProof\nnamespace ParanoidHarness\n\
+         theorem goal_checked : {EXPECTED_TARGET_TYPE_CONST} := @CandidateProof.solution\n\
+         end ParanoidHarness\n"
+    );
     let export_target = "ParanoidHarness.goal_checked";
 
     for (name, body) in [
@@ -590,40 +617,25 @@ pub fn run_triple_kernel_audit(
         fs::write(&p, body).map_err(|source| VerifierError::Io { path: p, source })?;
     }
 
-    let max_heartbeats = policy.max_heartbeats.max(3_000_000);
-    let max_rec_depth = policy.max_rec_depth.max(4_096);
-    let lean_mem_mb = policy.lean_mem_mb.max(1_024);
+    let mut audit_policy = policy.clone();
+    audit_policy.max_heartbeats = policy.max_heartbeats.max(3_000_000);
+    audit_policy.max_rec_depth = policy.max_rec_depth.max(4_096);
+    audit_policy.lean_mem_mb = policy.lean_mem_mb.max(1_024);
 
-    let root_arg = format!("--root={}", scratch.path.display());
-    let mem_arg = lean_mem_mb.to_string();
-    let hb_arg = format!("maxHeartbeats={max_heartbeats}");
-    let rd_arg = format!("maxRecDepth={max_rec_depth}");
+    let base_flags = base_lean_flags(&audit_policy, &scratch.path, true);
     for (src_name, olean_name) in [
         ("Spec.lean", "Spec.olean"),
         ("CandidateProof.lean", "CandidateProof.olean"),
         ("ParanoidHarness.lean", "ParanoidHarness.olean"),
     ] {
-        let c_args = [
-            "--trust=0",
-            root_arg.as_str(),
-            "-j",
-            "1",
-            "-M",
-            mem_arg.as_str(),
-            "-D",
-            hb_arg.as_str(),
-            "-D",
-            rd_arg.as_str(),
-            "-o",
-            olean_name,
-            src_name,
-        ];
+        let mut c_args = base_flags.clone();
+        c_args.extend(["-o".to_owned(), olean_name.to_owned(), src_name.to_owned()]);
         let res = run_sandboxed_bin(
-            &policy.lean_bin,
+            &audit_policy.lean_bin,
             &c_args,
             bins.bin_dir,
             &scratch.path,
-            policy,
+            &audit_policy,
             None,
         )?;
         if res.exit_code != Some(0) || res.timed_out {
@@ -637,13 +649,14 @@ pub fn run_triple_kernel_audit(
         }
     }
 
-    run_triple_kernel_on_scratch(
+    run_triple_kernel_with_bins(
+        &bins,
         &scratch.path,
         "ParanoidHarness",
         export_target,
         EXPECTED_TARGET_TYPE_CONST,
         axiom_profile,
-        policy,
+        &audit_policy,
         extra_forbidden_markers,
     )
 }

@@ -570,21 +570,13 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         ));
     }
 
-    let prlimit_path = Path::new("/usr/bin/prlimit");
-    #[cfg(target_os = "linux")]
-    if !prlimit_path.exists() {
-        return Err(VerifierError::PreflightFailed(
-            "required '/usr/bin/prlimit' binary missing on Linux host".into(),
-        ));
-    }
-
     let timeout_ms = policy.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
     let cpu_secs = (timeout_ms / 1000).max(2) + 5;
     let nofile = policy
         .rlimit_nofile
         .clamp(MIN_RLIMIT_NOFILE, MAX_RLIMIT_NOFILE);
 
-    let (inner_prog, mut inner_args): (&Path, Vec<OsString>) = if prlimit_path.exists() {
+    let build_prlimit_args = |target_bin: &Path| -> Vec<OsString> {
         let mut p_args: Vec<OsString> = vec![
             format!("--as={}", policy.rlimit_as_bytes).into(),
             format!("--fsize={}", policy.rlimit_fsize_bytes).into(),
@@ -595,10 +587,26 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
             p_args.push(format!("--nproc={nproc}").into());
         }
         p_args.push("--".into());
-        p_args.push(bin.as_os_str().to_os_string());
-        (prlimit_path, p_args)
-    } else {
-        (bin, Vec::new())
+        p_args.push(target_bin.as_os_str().to_os_string());
+        p_args
+    };
+
+    let (inner_prog, mut inner_args): (PathBuf, Vec<OsString>) = {
+        #[cfg(target_os = "linux")]
+        {
+            let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
+            let p_args = build_prlimit_args(bin);
+            (prlimit_bin, p_args)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Ok(prlimit_bin) = validate_executable_candidate(Path::new("/usr/bin/prlimit")) {
+                let p_args = build_prlimit_args(bin);
+                (prlimit_bin, p_args)
+            } else {
+                (bin.to_path_buf(), Vec::new())
+            }
+        }
     };
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
@@ -624,15 +632,15 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                     SandboxIsolation::Strict => "strict",
                     SandboxIsolation::RlimitOnly => unreachable!(),
                 };
-                c.arg("--mode").arg(mode_str).arg("--").arg(inner_prog);
+                c.arg("--mode").arg(mode_str).arg("--").arg(&inner_prog);
                 c
             } else {
-                Command::new(inner_prog)
+                Command::new(&inner_prog)
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Command::new(inner_prog)
+            Command::new(&inner_prog)
         }
     };
 
