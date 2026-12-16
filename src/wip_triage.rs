@@ -180,17 +180,48 @@ fn lower_extension(file_name_lower: &str) -> Option<&str> {
     Some(&file_name_lower[dot + 1..])
 }
 
-fn matches_dir_prefix(lower_path: &str, prefix_lower: &str) -> bool {
-    lower_path == prefix_lower
-        || lower_path.starts_with(&format!("{prefix_lower}/"))
-        || lower_path.contains(&format!("/{prefix_lower}/"))
-        || lower_path.ends_with(&format!("/{prefix_lower}"))
+fn normalize_core_prefix(raw: &str) -> Box<str> {
+    let norm = raw.replace('\\', "/");
+    let trimmed = norm.trim();
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    stripped
+        .trim_matches('/')
+        .to_ascii_lowercase()
+        .into_boxed_str()
+}
+
+/// Zero-allocation exact-segment-boundary check for root-anchored `--core-prefix` rules.
+fn is_root_dir_prefix(lower_path: &str, prefix_lower: &str) -> bool {
+    !prefix_lower.is_empty()
+        && lower_path
+            .strip_prefix(prefix_lower)
+            .is_some_and(|after| after.is_empty() || after.starts_with('/'))
+}
+
+/// Zero-allocation exact-segment-boundary check for generic core directories (`scripts/ci`, `.github`).
+fn has_dir_subpath(lower_path: &str, subpath_lower: &str) -> bool {
+    if subpath_lower.is_empty() {
+        return false;
+    }
+    let mut rest = lower_path;
+    loop {
+        if rest
+            .strip_prefix(subpath_lower)
+            .is_some_and(|after| after.is_empty() || after.starts_with('/'))
+        {
+            return true;
+        }
+        let Some(slash_idx) = rest.find('/') else {
+            return false;
+        };
+        rest = &rest[slash_idx + 1..];
+    }
 }
 
 /// Deterministically classifies a repository-relative path into a `TriageBucket`.
 #[must_use]
 pub fn classify_wip_path(path: &str) -> TriageBucket {
-    classify_wip_path_with_prefixes(path, &[])
+    classify_wip_path_normalized(path, &[])
 }
 
 /// Deterministically classifies a repository-relative path into a `TriageBucket`,
@@ -200,6 +231,15 @@ pub fn classify_wip_path_with_prefixes(
     path: &str,
     extra_core_prefixes: &[Box<str>],
 ) -> TriageBucket {
+    let normalized: Vec<Box<str>> = extra_core_prefixes
+        .iter()
+        .map(|p| normalize_core_prefix(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    classify_wip_path_normalized(path, &normalized)
+}
+
+fn classify_wip_path_normalized(path: &str, normalized_prefixes: &[Box<str>]) -> TriageBucket {
     let norm = path.replace('\\', "/");
     let stripped = norm.strip_prefix("./").unwrap_or(&norm);
     let is_dir = stripped.ends_with('/');
@@ -241,18 +281,11 @@ pub fn classify_wip_path_with_prefixes(
         return TriageBucket::SealEvidence0444;
     }
 
-    let is_core_dir = matches_dir_prefix(&lower, "scripts/ci")
-        || matches_dir_prefix(&lower, ".github")
-        || extra_core_prefixes.iter().any(|raw_p| {
-            let norm_p = raw_p.replace('\\', "/");
-            let clean_p = norm_p
-                .trim()
-                .strip_prefix("./")
-                .unwrap_or(norm_p.trim())
-                .trim_matches('/')
-                .to_ascii_lowercase();
-            !clean_p.is_empty() && matches_dir_prefix(&lower, &clean_p)
-        });
+    let is_core_dir = has_dir_subpath(&lower, "scripts/ci")
+        || has_dir_subpath(&lower, ".github")
+        || normalized_prefixes
+            .iter()
+            .any(|p| is_root_dir_prefix(&lower, p));
     if is_core_dir || matches!(ext, Some("py" | "sh" | "toml" | "md")) {
         return TriageBucket::ReviewCorePatch;
     }
@@ -298,18 +331,20 @@ pub fn triage_wip(req: &TriageWipRequest) -> Result<BrickTriagePlan, VerifierErr
         None => "unspecified".into(),
     };
 
+    let mut normalized_prefixes = Vec::with_capacity(req.extra_core_prefixes.len());
     for prefix in &req.extra_core_prefixes {
-        let trimmed = prefix.trim();
-        if trimmed.is_empty() {
+        let norm_p = normalize_core_prefix(prefix);
+        if norm_p.is_empty() {
             return Err(VerifierError::InvalidConfig(
                 "empty --core-prefix is forbidden".into(),
             ));
         }
         if let Err(dlp_err) =
-            scan_dlp_markers("core_prefix", trimmed, &req.extra_forbidden_markers)
+            scan_dlp_markers("core_prefix", prefix.trim(), &req.extra_forbidden_markers)
         {
             return Err(VerifierError::PreflightFailed(dlp_err));
         }
+        normalized_prefixes.push(norm_p);
     }
 
     let raw = read_utf8_safe(&req.porcelain_path, MAX_PORCELAIN_BYTES)?;
@@ -327,7 +362,7 @@ pub fn triage_wip(req: &TriageWipRequest) -> Result<BrickTriagePlan, VerifierErr
             continue;
         }
         let (status_xy, path) = parse_porcelain_line(line)?;
-        let bucket = classify_wip_path_with_prefixes(&path, &req.extra_core_prefixes);
+        let bucket = classify_wip_path_normalized(&path, &normalized_prefixes);
         bucket_counts.record(bucket);
         let dir_key = directory_bucket_key(&path);
         *dir_counts.entry(dir_key).or_insert(0) += 1;

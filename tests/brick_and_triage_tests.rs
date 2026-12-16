@@ -366,6 +366,14 @@ fn triage_wip_classifies_five_buckets_deterministically() -> Result<(), Box<dyn 
         classify_wip_path_with_prefixes("core/engine/pipeline.cfg", &custom_prefixes),
         TriageBucket::ReviewCorePatch
     );
+    assert_eq!(
+        classify_wip_path_with_prefixes("core/engine_v2/pipeline.cfg", &custom_prefixes),
+        TriageBucket::UnclassifiedHold
+    );
+    assert_eq!(
+        classify_wip_path_with_prefixes("archive/core/engine/pipeline.cfg", &custom_prefixes),
+        TriageBucket::UnclassifiedHold
+    );
 
     let td = TempDir::new()?;
     let porcelain_a = td.path().join("porcelain_a.txt");

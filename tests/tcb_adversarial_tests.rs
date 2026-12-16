@@ -31,8 +31,8 @@ use triple_kernel_lean4_tcb::triple_kernel::{
     extract_lean_compile_excerpt, parse_conleche_accepted_declarations,
     parse_conron_accepted_declarations, parse_nanoda_checked_declarations, KernelPolicy,
     KernelVerdict, DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES, MAX_NAME_HEAP_BYTES,
-    MAX_NDJSON_LINE_BYTES, MAX_NDJSON_RECORD_LINES, MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES,
-    MIN_NDJSON_RECORD_LINES,
+    MAX_NDJSON_LINE_BYTES, MAX_NDJSON_RECORD_LINES, MIN_ACCEPTED_DECLS, MIN_NAME_HEAP_BYTES,
+    MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES,
 };
 
 #[test]
@@ -730,16 +730,69 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
     assert_eq!(
         parse_conleche_accepted_declarations(
             "con-leche: accepted 1339 declarations (--verified)\n",
-            15
+            MIN_ACCEPTED_DECLS
         ),
         Some(1339)
     );
     assert_eq!(
         parse_conleche_accepted_declarations(
-            "con-leche: accepted 4 declarations (--verified)\n",
-            15
+            &format!(
+                "con-leche: accepted {} declarations (--verified)\n",
+                MIN_ACCEPTED_DECLS
+            ),
+            MIN_ACCEPTED_DECLS
+        ),
+        Some(MIN_ACCEPTED_DECLS)
+    );
+    assert_eq!(
+        parse_conleche_accepted_declarations(
+            &format!(
+                "con-leche: accepted {} declarations (--verified)\n",
+                MIN_ACCEPTED_DECLS - 1
+            ),
+            MIN_ACCEPTED_DECLS
         ),
         None
+    );
+    assert_eq!(
+        parse_conron_accepted_declarations(
+            &format!(
+                "con-ron: accepted {} declarations (--verified)\n",
+                MIN_ACCEPTED_DECLS - 1
+            ),
+            MIN_ACCEPTED_DECLS
+        ),
+        None
+    );
+    assert_eq!(
+        parse_conron_accepted_declarations(
+            &format!(
+                "con-ron: accepted {} declarations (--verified)\n",
+                MIN_ACCEPTED_DECLS
+            ),
+            MIN_ACCEPTED_DECLS
+        ),
+        Some(MIN_ACCEPTED_DECLS)
+    );
+    assert_eq!(
+        parse_nanoda_checked_declarations(
+            &format!(
+                "Checked {} declarations with no typechecker errors in 1ms\n",
+                MIN_ACCEPTED_DECLS - 1
+            ),
+            MIN_ACCEPTED_DECLS
+        ),
+        None
+    );
+    assert_eq!(
+        parse_nanoda_checked_declarations(
+            &format!(
+                "Checked {} declarations with no typechecker errors in 1ms\n",
+                MIN_ACCEPTED_DECLS
+            ),
+            MIN_ACCEPTED_DECLS
+        ),
+        Some(MIN_ACCEPTED_DECLS)
     );
 
     assert!(evaluate_kernel_policy(

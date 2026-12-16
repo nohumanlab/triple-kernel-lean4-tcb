@@ -12,7 +12,11 @@ use crate::harness::{AxiomProfile, EXPECTED_TARGET_TYPE_CONST};
 use crate::sandbox::sanitize_diagnostics;
 
 pub const MIN_EXPORT_BYTES: u64 = 1_024;
-pub const MIN_ACCEPTED_DECLS: u64 = 3;
+/// Minimum declaration count accepted from external kernel checkers (`con-ron`, `nanoda_bin`,
+/// `con-leche`). Minimal pure-`Prop` proofs (e.g., `pub_01`) export 5 declarations
+/// (`False`, `Not`, `Spec.TargetStatement`, `CandidateProof.solution`, `_nhl_checked_*`)
+/// in `con-ron` and 6 in `nanoda_bin`; anything below 5 cannot carry the full target closure.
+pub const MIN_ACCEPTED_DECLS: u64 = 5;
 pub const MAX_NAME_CHAIN_DEPTH: u16 = 64;
 pub const MIN_NAME_HEAP_BYTES: usize = 64;
 pub const MAX_NAME_HEAP_BYTES: usize = 256 * 1024 * 1024;
