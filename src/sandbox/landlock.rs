@@ -1,0 +1,299 @@
+//! Linux Landlock LSM ruleset enforcement and `__sandbox-exec` trampoline.
+
+#[cfg(target_os = "linux")]
+use std::env;
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::ErrorKind;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
+use crate::error::VerifierError;
+#[cfg(target_os = "linux")]
+use super::{validate_system_root_executable, SANDBOX_PREFLIGHT_EXIT_CODE};
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_trampoline_exe() -> Result<PathBuf, VerifierError> {
+    if let Some(bin_env) = env::var_os("CARGO_BIN_EXE_triple-kernel-lean4-tcb") {
+        let p = PathBuf::from(bin_env);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let exe = env::current_exe().map_err(|source| VerifierError::Io {
+        path: PathBuf::from("<current_exe>"),
+        source,
+    })?;
+    let parent_name = exe.parent().and_then(Path::file_name);
+    let in_test_dir = parent_name == Some(OsStr::new("deps"))
+        || (parent_name == Some(OsStr::new("out"))
+            && exe
+                .ancestors()
+                .any(|a| a.file_name() == Some(OsStr::new("build"))));
+    if in_test_dir {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            let bin = ancestor.join("triple-kernel-lean4-tcb");
+            if bin.is_file() {
+                return Ok(bin);
+            }
+        }
+        return Err(VerifierError::PreflightFailed(
+            "sandbox trampoline binary 'triple-kernel-lean4-tcb' not found in cargo target dir"
+                .into(),
+        ));
+    }
+    Ok(exe)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock(
+    rw_dirs: &[PathBuf],
+    ro_paths: &[PathBuf],
+    strict: bool,
+) -> Result<(), VerifierError> {
+    use landlock::{
+        Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
+    };
+
+    let (abi, compat) = if strict {
+        (ABI::V4, CompatLevel::HardRequirement)
+    } else {
+        (ABI::V5, CompatLevel::BestEffort)
+    };
+
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(compat)
+        .handle_access(AccessFs::from_all(abi))
+        .map_err(|e| VerifierError::PreflightFailed(format!("LANDLOCK_FS_HANDLE: {e}").into()))?
+        .handle_access(AccessNet::from_all(abi))
+        .map_err(|e| VerifierError::PreflightFailed(format!("LANDLOCK_NET_HANDLE: {e}").into()))?
+        .create()
+        .map_err(|e| VerifierError::PreflightFailed(format!("LANDLOCK_CREATE: {e}").into()))?;
+
+    let system_ro = [
+        "/usr",
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/proc/self",
+        "/sys/devices/system/cpu",
+        "/dev/urandom",
+        "/dev/zero",
+    ];
+    for p in system_ro.iter().map(Path::new) {
+        let Ok(meta) = fs::metadata(p) else {
+            continue;
+        };
+        let access = if meta.is_dir() {
+            AccessFs::from_read(abi)
+        } else {
+            AccessFs::ReadFile.into()
+        };
+        let fd = PathFd::new(p).map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_RO_FD({}): {e}", p.display()).into())
+        })?;
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, access)).map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_RO_RULE({}): {e}", p.display()).into())
+        })?;
+    }
+
+    for p in ro_paths {
+        let lmeta = match fs::symlink_metadata(p) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if strict {
+                    return Err(VerifierError::PreflightFailed(
+                        format!("LANDLOCK_RO_MISSING: {}", p.display()).into(),
+                    ));
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(VerifierError::PreflightFailed(
+                    format!("LANDLOCK_RO_STAT({}): {e}", p.display()).into(),
+                ));
+            }
+        };
+        if lmeta.file_type().is_symlink() {
+            return Err(VerifierError::PreflightFailed(
+                format!("LANDLOCK_RO_SYMLINK_FORBIDDEN: {}", p.display()).into(),
+            ));
+        }
+        let access = if lmeta.is_dir() {
+            AccessFs::from_read(abi)
+        } else {
+            AccessFs::ReadFile | AccessFs::Execute
+        };
+        let fd = PathFd::new(p).map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_RO_FD({}): {e}", p.display()).into())
+        })?;
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, access)).map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_RO_RULE({}): {e}", p.display()).into())
+        })?;
+    }
+
+    for dir in rw_dirs {
+        let lmeta = fs::symlink_metadata(dir).map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_RW_STAT({}): {e}", dir.display()).into())
+        })?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+            return Err(VerifierError::PreflightFailed(
+                format!("LANDLOCK_RW_SYMLINK_FORBIDDEN: {}", dir.display()).into(),
+            ));
+        }
+        let fd = PathFd::new(dir).map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_RW_FD({}): {e}", dir.display()).into())
+        })?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
+            .map_err(|e| {
+                VerifierError::PreflightFailed(
+                    format!("LANDLOCK_RW_RULE({}): {e}", dir.display()).into(),
+                )
+            })?;
+    }
+
+    if Path::new("/dev/null").exists() {
+        let fd = PathFd::new("/dev/null").map_err(|e| {
+            VerifierError::PreflightFailed(format!("LANDLOCK_DEVNULL_FD: {e}").into())
+        })?;
+        let devnull_access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, devnull_access))
+            .map_err(|e| {
+                VerifierError::PreflightFailed(format!("LANDLOCK_DEVNULL_RULE: {e}").into())
+            })?;
+    }
+
+    let status = ruleset.restrict_self().map_err(|e| {
+        VerifierError::PreflightFailed(format!("LANDLOCK_RESTRICT_SELF: {e}").into())
+    })?;
+    if strict && status.ruleset != RulesetStatus::FullyEnforced {
+        return Err(VerifierError::PreflightFailed(
+            format!(
+                "LANDLOCK_NOT_FULLY_ENFORCED: strict mode got {:?}",
+                status.ruleset
+            )
+            .into(),
+        ));
+    }
+    if !strict && status.ruleset == RulesetStatus::NotEnforced {
+        eprintln!(
+            "[sandbox] warning: Landlock Auto downgraded to {:?} (no_new_privs={})",
+            status.ruleset, status.no_new_privs
+        );
+    }
+    Ok(())
+}
+
+/// Hidden internal trampoline (`__sandbox-exec`) that enforces Landlock FS+Net isolation
+/// before `exec()`ing `/usr/bin/prlimit ... -- <bin> <args...>`.
+pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
+    let mut rw_dirs: Vec<PathBuf> = Vec::new();
+    let mut ro_paths: Vec<PathBuf> = Vec::new();
+    let mut strict: Option<bool> = None;
+    let mut split_idx: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rw" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    VerifierError::InvalidConfig("missing path after --rw".into())
+                })?;
+                rw_dirs.push(PathBuf::from(val));
+            }
+            "--ro" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    VerifierError::InvalidConfig("missing path after --ro".into())
+                })?;
+                ro_paths.push(PathBuf::from(val));
+            }
+            "--mode" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    VerifierError::InvalidConfig("missing value after --mode".into())
+                })?;
+                strict = Some(match val.as_str() {
+                    "strict" => true,
+                    "auto" => false,
+                    other => {
+                        return Err(VerifierError::InvalidConfig(
+                            format!("invalid __sandbox-exec --mode '{other}'").into(),
+                        ));
+                    }
+                });
+            }
+            "--" => {
+                split_idx = Some(i + 1);
+                break;
+            }
+            other => {
+                return Err(VerifierError::InvalidConfig(
+                    format!("unknown flag '{other}' in __sandbox-exec").into(),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let strict_mode = strict.ok_or_else(|| {
+        VerifierError::InvalidConfig("missing --mode in __sandbox-exec".into())
+    })?;
+    if rw_dirs.is_empty() {
+        return Err(VerifierError::InvalidConfig(
+            "missing --rw in __sandbox-exec".into(),
+        ));
+    }
+    let cmd_start = split_idx.ok_or_else(|| {
+        VerifierError::InvalidConfig("missing '--' separator in __sandbox-exec".into())
+    })?;
+    let cmd_slice = args.get(cmd_start..).filter(|s| !s.is_empty()).ok_or_else(|| {
+        VerifierError::InvalidConfig("missing target command after '--' in __sandbox-exec".into())
+    })?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let prlimit_checked = match validate_system_root_executable(Path::new(&cmd_slice[0])) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("sandbox preflight failed: {err}");
+                return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
+            }
+        };
+        if let Err(err) = apply_landlock(&rw_dirs, &ro_paths, strict_mode) {
+            eprintln!("sandbox preflight failed: {err}");
+            return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
+        }
+        // NOTE (`#![forbid(unsafe_code)]`): `fexecve(2)` / `execveat(2)` on an open fd requires
+        // `unsafe` FFI and is barred by crate policy; `validate_system_root_executable` + parent
+        // pre/post SHA-256 parity checks close TOCTOU substitution in pure safe Rust.
+        let mut cmd = Command::new(&prlimit_checked);
+        cmd.args(&cmd_slice[1..]);
+        let err = cmd.exec();
+        Err(VerifierError::Io {
+            path: prlimit_checked,
+            source: err,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (rw_dirs, ro_paths, strict_mode, cmd_slice);
+        Err(VerifierError::PreflightFailed(
+            "__sandbox-exec requires Linux Landlock".into(),
+        ))
+    }
+}

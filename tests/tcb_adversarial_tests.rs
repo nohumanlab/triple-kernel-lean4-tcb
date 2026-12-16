@@ -12,7 +12,9 @@ use triple_kernel_lean4_tcb::harness::{
 };
 use triple_kernel_lean4_tcb::lexer::{scan_candidate_proof, ToolchainTier};
 use triple_kernel_lean4_tcb::sandbox::{
-    run_sandbox_trampoline, run_sandboxed_bin, SandboxIsolation, SandboxPolicy,
+    run_sandbox_trampoline, run_sandboxed_bin, validate_no_symlink_dir, validate_no_symlink_ro_path,
+    validate_system_root_executable, SandboxIsolation, SandboxPolicy, MAX_RLIMIT_NOFILE,
+    MAX_TIMEOUT_MS, MIN_RLIMIT_NOFILE, MIN_TIMEOUT_MS,
 };
 use triple_kernel_lean4_tcb::sha256::{open_regular_file_safe, sha256_hex};
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
@@ -20,9 +22,11 @@ use triple_kernel_lean4_tcb::tokenizer::{
     extract_witness_from_tokens, tokenize_lean4, LexToken,
 };
 use triple_kernel_lean4_tcb::triple_kernel::{
-    audit_ndjson_export_stream, audit_ndjson_export_stream_typed,
+    audit_ndjson_export_stream, audit_ndjson_export_stream_bounded,
+    audit_ndjson_export_stream_typed, extract_lean_compile_excerpt,
     parse_conron_accepted_declarations, parse_nanoda_checked_declarations,
-    DEFAULT_MAX_NAME_HEAP_BYTES,
+    DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES, MAX_NAME_HEAP_BYTES, MAX_NDJSON_LINE_BYTES,
+    MAX_NDJSON_RECORD_LINES, MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES,
 };
 
 #[test]
@@ -436,5 +440,243 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
         run_sandbox_trampoline(&["--rw".into(), "/tmp".into(), "--mode".into(), "strict".into()])
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn c04_sandbox_and_ndjson_bounds_reject_zero_and_extreme_values() -> Result<(), Box<dyn Error>> {
+    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    assert!(policy.validate_bounds().is_ok());
+
+    // Exact finite boundaries for timeout_ms and rlimit_nofile succeed.
+    policy.timeout_ms = MIN_TIMEOUT_MS;
+    policy.rlimit_nofile = MIN_RLIMIT_NOFILE;
+    assert!(policy.validate_bounds().is_ok());
+    policy.timeout_ms = MAX_TIMEOUT_MS;
+    policy.rlimit_nofile = MAX_RLIMIT_NOFILE;
+    assert!(policy.validate_bounds().is_ok());
+
+    // Zero and extreme edge values must be rejected explicitly.
+    for bad_timeout in [0_u64, MIN_TIMEOUT_MS - 1, MAX_TIMEOUT_MS + 1, u64::MAX] {
+        let mut p = policy.clone();
+        p.timeout_ms = bad_timeout;
+        assert!(p.validate_bounds().is_err(), "expected err for timeout={bad_timeout}");
+    }
+    for bad_nofile in [0_u64, MIN_RLIMIT_NOFILE - 1, MAX_RLIMIT_NOFILE + 1, u64::MAX] {
+        let mut p = policy.clone();
+        p.rlimit_nofile = bad_nofile;
+        assert!(p.validate_bounds().is_err(), "expected err for nofile={bad_nofile}");
+    }
+    for bad_as in [0_u64, 1024, u64::MAX] {
+        let mut p = policy.clone();
+        p.rlimit_as_bytes = bad_as;
+        assert!(p.validate_bounds().is_err(), "expected err for as={bad_as}");
+    }
+    for bad_fsize in [0_u64, 512, u64::MAX] {
+        let mut p = policy.clone();
+        p.rlimit_fsize_bytes = bad_fsize;
+        assert!(p.validate_bounds().is_err(), "expected err for fsize={bad_fsize}");
+    }
+    for bad_nproc in [Some(0_u64), Some(u64::MAX)] {
+        let mut p = policy.clone();
+        p.rlimit_nproc = bad_nproc;
+        assert!(p.validate_bounds().is_err(), "expected err for nproc={bad_nproc:?}");
+    }
+
+    // NDJSON bounds validation (zero and extreme values rejected).
+    let td = TempDir::new()?;
+    let ndjson_p = td.path().join("sample.ndjson");
+    let mut lines = String::new();
+    for i in 1..=25 {
+        lines.push_str(&format!("{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"n{i}\"}}}}\n"));
+    }
+    fs::write(&ndjson_p, &lines)?;
+
+    for bad_heap in [0_usize, MIN_NAME_HEAP_BYTES - 1, MAX_NAME_HEAP_BYTES + 1, usize::MAX] {
+        assert!(audit_ndjson_export_stream_bounded(
+            &ndjson_p,
+            "_nhl_checked_0000",
+            None,
+            AxiomProfile::Constructive,
+            bad_heap,
+            MAX_NDJSON_LINE_BYTES,
+            MAX_NDJSON_RECORD_LINES,
+        )
+        .is_err());
+    }
+    for bad_line in [0_usize, MIN_NDJSON_LINE_BYTES - 1, MAX_NDJSON_LINE_BYTES + 1, usize::MAX] {
+        assert!(audit_ndjson_export_stream_bounded(
+            &ndjson_p,
+            "_nhl_checked_0000",
+            None,
+            AxiomProfile::Constructive,
+            DEFAULT_MAX_NAME_HEAP_BYTES,
+            bad_line,
+            MAX_NDJSON_RECORD_LINES,
+        )
+        .is_err());
+    }
+    for bad_recs in [0_u64, MIN_NDJSON_RECORD_LINES - 1, MAX_NDJSON_RECORD_LINES + 1, u64::MAX] {
+        assert!(audit_ndjson_export_stream_bounded(
+            &ndjson_p,
+            "_nhl_checked_0000",
+            None,
+            AxiomProfile::Constructive,
+            DEFAULT_MAX_NAME_HEAP_BYTES,
+            MAX_NDJSON_LINE_BYTES,
+            bad_recs,
+        )
+        .is_err());
+    }
+
+    // Exceeding record cap fails closed with NDJSON_RECORD_CAP_EXCEEDED.
+    let err_rec = audit_ndjson_export_stream_bounded(
+        &ndjson_p,
+        "_nhl_checked_0000",
+        None,
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+        MAX_NDJSON_LINE_BYTES,
+        MIN_NDJSON_RECORD_LINES,
+    )
+    .unwrap_err();
+    assert!(err_rec.to_string().contains("NDJSON_RECORD_CAP_EXCEEDED"));
+
+    // Exceeding line byte cap fails closed with NDJSON_LINE_TOO_LARGE.
+    let long_p = td.path().join("long_line.ndjson");
+    let long_str = "a".repeat(MIN_NDJSON_LINE_BYTES + 32);
+    fs::write(&long_p, format!("{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{long_str}\"}}}}\n"))?;
+    let err_line = audit_ndjson_export_stream_bounded(
+        &long_p,
+        "_nhl_checked_0000",
+        None,
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+        MIN_NDJSON_LINE_BYTES,
+        MAX_NDJSON_RECORD_LINES,
+    )
+    .unwrap_err();
+    assert!(err_line.to_string().contains("NDJSON_LINE_TOO_LARGE"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a04_rejects_symlinks_and_parent_traversal_in_scratch_and_extra_ro() -> Result<(), Box<dyn Error>>
+{
+    use std::os::unix::fs::symlink;
+
+    let td = TempDir::new()?;
+    let real_dir = td.path().join("real_dir");
+    fs::create_dir(&real_dir)?;
+    let real_file = real_dir.join("data.txt");
+    fs::write(&real_file, "ok\n")?;
+
+    let sym_dir = td.path().join("sym_dir");
+    symlink(&real_dir, &sym_dir)?;
+    let sym_file = td.path().join("sym_file.txt");
+    symlink(&real_file, &sym_file)?;
+    let broken_sym = td.path().join("broken_sym.txt");
+    symlink(td.path().join("nonexistent_target"), &broken_sym)?;
+
+    // Direct symlink and symlink-parent scratch_dir must be rejected.
+    assert!(validate_no_symlink_dir(&sym_dir, "scratch_dir").is_err());
+    let nested_under_sym = sym_dir.join("sub");
+    fs::create_dir_all(real_dir.join("sub"))?;
+    assert!(validate_no_symlink_dir(&nested_under_sym, "scratch_dir").is_err());
+    assert!(validate_no_symlink_dir(&td.path().join("real_dir/../real_dir"), "scratch_dir").is_err());
+
+    // Direct symlink, symlink-parent, dangling symlink, and '..' in extra_ro_paths must be rejected.
+    assert!(validate_no_symlink_ro_path(&sym_file, true).is_err());
+    assert!(validate_no_symlink_ro_path(&sym_dir.join("data.txt"), true).is_err());
+    assert!(validate_no_symlink_ro_path(&broken_sym, true).is_err());
+    assert!(validate_no_symlink_ro_path(&real_dir.join("../real_dir/data.txt"), true).is_err());
+
+    // End-to-end run_sandboxed_bin also rejects symlink scratch_dir and symlink extra_ro_paths.
+    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    policy.serialize_workers = false;
+    policy.sandbox_isolation = SandboxIsolation::RlimitOnly;
+    let err_scratch = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[real_file.as_os_str()],
+        Path::new("/bin"),
+        &sym_dir,
+        &policy,
+        None,
+    )
+    .unwrap_err();
+    assert!(err_scratch.to_string().contains("symlink"));
+
+    policy.extra_ro_paths.push(sym_file);
+    let err_ro = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[real_file.as_os_str()],
+        Path::new("/bin"),
+        &real_dir,
+        &policy,
+        None,
+    )
+    .unwrap_err();
+    assert!(err_ro.to_string().contains("symlink"));
+    Ok(())
+}
+
+#[test]
+fn a14_extracts_bounded_sanitized_lean_compile_excerpt() -> Result<(), Box<dyn Error>> {
+    let scratch = TempDir::new()?;
+    let raw = format!(
+        "{}/CandidateProof.lean:17:4: error: type mismatch\n  Nat\nhas type\n  Bool\n",
+        scratch.path().display()
+    );
+    let excerpt = extract_lean_compile_excerpt(&raw, "CandidateProof.lean", false, scratch.path(), &[]);
+    assert!(excerpt.contains("CandidateProof.lean @ 17:4"));
+    assert!(excerpt.contains("type mismatch"));
+    assert!(!excerpt.contains(&scratch.path().display().to_string()));
+
+    // Oversized UTF-8 output stays strictly bounded.
+    let huge = format!(
+        "Spec.lean:3:0: error: {}\n",
+        "∀".repeat(1000)
+    );
+    let bounded = extract_lean_compile_excerpt(&huge, "Spec.lean", false, scratch.path(), &[]);
+    assert!(bounded.len() <= MAX_COMPILE_DIAG_BYTES);
+    assert!(bounded.contains("Spec.lean @ 3:0"));
+
+    // DLP markers are redacted cleanly.
+    let secret_err = "CandidateProof.lean:1:0: error: leaked sk-ant-api03-synthetic";
+    let redacted =
+        extract_lean_compile_excerpt(secret_err, "CandidateProof.lean", false, scratch.path(), &[]);
+    assert_eq!(redacted.as_ref(), "[REDACTED_BY_DLP_SCANNER]");
+
+    // Timeout with empty output produces module-tagged message.
+    let timeout_msg =
+        extract_lean_compile_excerpt("", "ParanoidHarness.lean", true, scratch.path(), &[]);
+    assert!(timeout_msg.contains("ParanoidHarness.lean @ timeout"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn c05_c10_prlimit_hardening_and_strict_non_degradation() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    assert_eq!(SandboxIsolation::default(), SandboxIsolation::Auto);
+    assert_eq!(SandboxIsolation::Strict.mode_label(), "landlock_strict");
+    assert_eq!(SandboxIsolation::RlimitOnly.mode_label(), "rlimit_only");
+
+    // /usr/bin/prlimit passes canonical non-symlink, root-owned, non-world-writable validation.
+    let prlimit = validate_system_root_executable(Path::new("/usr/bin/prlimit"))?;
+    assert_eq!(prlimit, Path::new("/usr/bin/prlimit"));
+
+    // Non-root user binary, world-writable binary, and symlink must fail system-root validation.
+    let td = TempDir::new()?;
+    let user_bin = td.path().join("fake_prlimit");
+    fs::write(&user_bin, "#!/bin/sh\n")?;
+    fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755))?;
+    assert!(validate_system_root_executable(&user_bin).is_err());
+
+    let sym_bin = td.path().join("sym_prlimit");
+    symlink("/usr/bin/prlimit", &sym_bin)?;
+    assert!(validate_system_root_executable(&sym_bin).is_err());
     Ok(())
 }

@@ -19,7 +19,6 @@ use crate::sandbox::{
     SandboxIsolation, SandboxPolicy, ScratchDirGuard, DEFAULT_LEAN_MEM_MB,
     DEFAULT_MAX_HEARTBEATS, DEFAULT_MAX_REC_DEPTH, DEFAULT_RLIMIT_AS_BYTES,
     DEFAULT_RLIMIT_FSIZE_BYTES, DEFAULT_RLIMIT_NOFILE, DEFAULT_TIMEOUT_MS, DEFAULT_TOOLCHAIN_DIR,
-    MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
 };
 use crate::sha256::{
     random_nonce_hex, read_utf8_safe, sha256_file_safe, sha256_hex, MAX_CANDIDATE_BYTES,
@@ -192,17 +191,8 @@ fn make_sandbox_policy(
     cfg: &VerifierConfig,
     ov: RunOverrides,
 ) -> Result<SandboxPolicy, VerifierError> {
-    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ov.timeout_ms) {
-        return Err(VerifierError::InvalidConfig(
-            format!(
-                "timeout_ms {} outside {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS}",
-                ov.timeout_ms
-            )
-            .into(),
-        ));
-    }
     let lean_bin = resolve_lean_binary(cfg.lean_bin.as_deref())?;
-    Ok(SandboxPolicy {
+    let policy = SandboxPolicy {
         lean_bin,
         max_heartbeats: ov.max_heartbeats,
         max_rec_depth: ov.max_rec_depth,
@@ -216,7 +206,9 @@ fn make_sandbox_policy(
         sandbox_isolation: cfg.sandbox_isolation,
         extra_ro_paths: cfg.extra_ro_paths.clone(),
         timeout_ms: ov.timeout_ms,
-    })
+    };
+    policy.validate_bounds()?;
+    Ok(policy)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

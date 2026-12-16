@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
@@ -20,10 +20,26 @@ use crate::dlp::scan_dlp_markers;
 use crate::error::VerifierError;
 use crate::sha256::random_nonce_hex;
 
+mod landlock;
+mod validation;
+pub use landlock::run_sandbox_trampoline;
+#[cfg(target_os = "linux")]
+use landlock::resolve_trampoline_exe;
+pub use validation::{
+    validate_no_symlink_dir, validate_no_symlink_ro_path, validate_system_root_executable,
+};
+use validation::validate_executable_candidate;
+
 pub const DEFAULT_TOOLCHAIN_DIR: &str = "leanprover--lean4---v4.36.0";
 pub const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 256 * 1024;
 pub const MIN_RLIMIT_NOFILE: u64 = 64;
 pub const MAX_RLIMIT_NOFILE: u64 = 4_096;
+pub const MIN_RLIMIT_AS_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_RLIMIT_AS_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const MIN_RLIMIT_FSIZE_BYTES: u64 = 4_096;
+pub const MAX_RLIMIT_FSIZE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MIN_RLIMIT_NPROC: u64 = 1;
+pub const MAX_RLIMIT_NPROC: u64 = 65_536;
 pub const MIN_TIMEOUT_MS: u64 = 250;
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_MAX_HEARTBEATS: u64 = 200_000;
@@ -37,6 +53,14 @@ pub const SANDBOX_PREFLIGHT_EXIT_CODE: u8 = 78;
 
 static GLOBAL_TOOLCHAIN_SERIALIZER: Mutex<()> = Mutex::new(());
 
+/// Isolation level for subprocess execution.
+///
+/// - `Auto` (default): Linux Landlock (`ABI::V5`, `BestEffort`) + `prlimit`.
+/// - `Strict`: Linux Landlock (`ABI::V4`, `HardRequirement`) + `RulesetStatus::FullyEnforced`.
+///   Fails closed (`VerifierError::PreflightFailed`) on non-Linux or unenforced Landlock and
+///   can **never** silently degrade to `RlimitOnly`.
+/// - `RlimitOnly`: Explicit CLI/API opt-out (`--sandbox rlimit-only`) required by the v0.3 spec
+///   for non-Landlock compatibility/diagnostic environments; never selected by default.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxIsolation {
@@ -99,6 +123,57 @@ impl SandboxPolicy {
             timeout_ms: DEFAULT_TIMEOUT_MS,
         }
     }
+
+    /// Validates that timeout and rlimit bounds are finite, non-zero, and within TCB safety limits.
+    pub fn validate_bounds(&self) -> Result<(), VerifierError> {
+        if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(VerifierError::InvalidConfig(
+                format!(
+                    "timeout_ms {} outside {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS}",
+                    self.timeout_ms
+                )
+                .into(),
+            ));
+        }
+        if !(MIN_RLIMIT_NOFILE..=MAX_RLIMIT_NOFILE).contains(&self.rlimit_nofile) {
+            return Err(VerifierError::InvalidConfig(
+                format!(
+                    "rlimit_nofile {} outside {MIN_RLIMIT_NOFILE}..={MAX_RLIMIT_NOFILE}",
+                    self.rlimit_nofile
+                )
+                .into(),
+            ));
+        }
+        if !(MIN_RLIMIT_AS_BYTES..=MAX_RLIMIT_AS_BYTES).contains(&self.rlimit_as_bytes) {
+            return Err(VerifierError::InvalidConfig(
+                format!(
+                    "rlimit_as_bytes {} outside {MIN_RLIMIT_AS_BYTES}..={MAX_RLIMIT_AS_BYTES}",
+                    self.rlimit_as_bytes
+                )
+                .into(),
+            ));
+        }
+        if !(MIN_RLIMIT_FSIZE_BYTES..=MAX_RLIMIT_FSIZE_BYTES).contains(&self.rlimit_fsize_bytes) {
+            return Err(VerifierError::InvalidConfig(
+                format!(
+                    "rlimit_fsize_bytes {} outside {MIN_RLIMIT_FSIZE_BYTES}..={MAX_RLIMIT_FSIZE_BYTES}",
+                    self.rlimit_fsize_bytes
+                )
+                .into(),
+            ));
+        }
+        if let Some(nproc) = self.rlimit_nproc {
+            if !(MIN_RLIMIT_NPROC..=MAX_RLIMIT_NPROC).contains(&nproc) {
+                return Err(VerifierError::InvalidConfig(
+                    format!(
+                        "rlimit_nproc {nproc} outside {MIN_RLIMIT_NPROC}..={MAX_RLIMIT_NPROC}"
+                    )
+                    .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Resolves the `lean` executable portably without hardcoded host usernames:
@@ -145,35 +220,6 @@ pub fn resolve_lean_binary(explicit: Option<&Path>) -> Result<PathBuf, VerifierE
     Err(VerifierError::PreflightFailed(
         "Lean 4 binary not found; pass --lean-bin <path> or set LEAN_BIN / install via elan".into(),
     ))
-}
-
-fn validate_executable_candidate(path: &Path) -> Result<PathBuf, VerifierError> {
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(VerifierError::UnsafeFile {
-            path: path.to_path_buf(),
-            reason: "parent-directory '..' traversal forbidden in binary path".into(),
-        });
-    }
-    let canon = fs::canonicalize(path).map_err(|source| VerifierError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let meta = match fs::metadata(&canon) {
-        Ok(meta) => meta,
-        Err(source) => {
-            return Err(VerifierError::Io {
-                path: canon,
-                source,
-            });
-        }
-    };
-    if !meta.file_type().is_file() {
-        return Err(VerifierError::UnsafeFile {
-            path: canon,
-            reason: "resolved lean binary is not a regular file".into(),
-        });
-    }
-    Ok(canon)
 }
 
 /// RAII guard for ephemeral `0700` scratch directory (`nhl-tcb-run-<nonce>`).
@@ -300,255 +346,6 @@ pub fn base_lean_flags(policy: &SandboxPolicy, scratch_dir: &Path, trust_zero: b
     args
 }
 
-#[cfg(target_os = "linux")]
-fn resolve_trampoline_exe() -> Result<PathBuf, VerifierError> {
-    if let Some(bin_env) = env::var_os("CARGO_BIN_EXE_triple-kernel-lean4-tcb") {
-        let p = PathBuf::from(bin_env);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    let exe = env::current_exe().map_err(|source| VerifierError::Io {
-        path: PathBuf::from("<current_exe>"),
-        source,
-    })?;
-    let parent_name = exe.parent().and_then(Path::file_name);
-    let in_test_dir = parent_name == Some(OsStr::new("deps"))
-        || (parent_name == Some(OsStr::new("out"))
-            && exe
-                .ancestors()
-                .any(|a| a.file_name() == Some(OsStr::new("build"))));
-    if in_test_dir {
-        for ancestor in exe.ancestors().skip(1).take(6) {
-            let bin = ancestor.join("triple-kernel-lean4-tcb");
-            if bin.is_file() {
-                return Ok(bin);
-            }
-        }
-        return Err(VerifierError::PreflightFailed(
-            "sandbox trampoline binary 'triple-kernel-lean4-tcb' not found in cargo target dir"
-                .into(),
-        ));
-    }
-    Ok(exe)
-}
-
-#[cfg(target_os = "linux")]
-fn apply_landlock(
-    rw_dirs: &[PathBuf],
-    ro_paths: &[PathBuf],
-    strict: bool,
-) -> Result<(), VerifierError> {
-    use landlock::{
-        Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
-        RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
-    };
-
-    let (abi, compat) = if strict {
-        (ABI::V4, CompatLevel::HardRequirement)
-    } else {
-        (ABI::V5, CompatLevel::BestEffort)
-    };
-
-    let mut ruleset = Ruleset::default()
-        .set_compatibility(compat)
-        .handle_access(AccessFs::from_all(abi))
-        .map_err(|e| VerifierError::PreflightFailed(format!("LANDLOCK_FS_HANDLE: {e}").into()))?
-        .handle_access(AccessNet::from_all(abi))
-        .map_err(|e| VerifierError::PreflightFailed(format!("LANDLOCK_NET_HANDLE: {e}").into()))?
-        .create()
-        .map_err(|e| VerifierError::PreflightFailed(format!("LANDLOCK_CREATE: {e}").into()))?;
-
-    let system_ro = [
-        "/usr",
-        "/bin",
-        "/lib",
-        "/lib64",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.conf",
-        "/etc/ld.so.conf.d",
-        "/proc/self",
-        "/sys/devices/system/cpu",
-        "/dev/urandom",
-        "/dev/zero",
-    ];
-    for p in system_ro.iter().map(Path::new) {
-        let Ok(meta) = fs::metadata(p) else {
-            continue;
-        };
-        let access = if meta.is_dir() {
-            AccessFs::from_read(abi)
-        } else {
-            AccessFs::ReadFile.into()
-        };
-        let fd = PathFd::new(p).map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_RO_FD({}): {e}", p.display()).into())
-        })?;
-        ruleset = ruleset.add_rule(PathBeneath::new(fd, access)).map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_RO_RULE({}): {e}", p.display()).into())
-        })?;
-    }
-
-    for p in ro_paths {
-        let Ok(meta) = fs::metadata(p) else {
-            if strict {
-                return Err(VerifierError::PreflightFailed(
-                    format!("LANDLOCK_RO_MISSING: {}", p.display()).into(),
-                ));
-            }
-            continue;
-        };
-        let access = if meta.is_dir() {
-            AccessFs::from_read(abi)
-        } else {
-            AccessFs::ReadFile | AccessFs::Execute
-        };
-        let fd = PathFd::new(p).map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_RO_FD({}): {e}", p.display()).into())
-        })?;
-        ruleset = ruleset.add_rule(PathBeneath::new(fd, access)).map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_RO_RULE({}): {e}", p.display()).into())
-        })?;
-    }
-
-    for dir in rw_dirs {
-        let fd = PathFd::new(dir).map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_RW_FD({}): {e}", dir.display()).into())
-        })?;
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
-            .map_err(|e| {
-                VerifierError::PreflightFailed(
-                    format!("LANDLOCK_RW_RULE({}): {e}", dir.display()).into(),
-                )
-            })?;
-    }
-
-    if Path::new("/dev/null").exists() {
-        let fd = PathFd::new("/dev/null").map_err(|e| {
-            VerifierError::PreflightFailed(format!("LANDLOCK_DEVNULL_FD: {e}").into())
-        })?;
-        let devnull_access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, devnull_access))
-            .map_err(|e| {
-                VerifierError::PreflightFailed(format!("LANDLOCK_DEVNULL_RULE: {e}").into())
-            })?;
-    }
-
-    let status = ruleset.restrict_self().map_err(|e| {
-        VerifierError::PreflightFailed(format!("LANDLOCK_RESTRICT_SELF: {e}").into())
-    })?;
-    if strict && status.ruleset != RulesetStatus::FullyEnforced {
-        return Err(VerifierError::PreflightFailed(
-            format!(
-                "LANDLOCK_NOT_FULLY_ENFORCED: strict mode got {:?}",
-                status.ruleset
-            )
-            .into(),
-        ));
-    }
-    if !strict && status.ruleset == RulesetStatus::NotEnforced {
-        eprintln!(
-            "[sandbox] warning: Landlock Auto downgraded to {:?} (no_new_privs={})",
-            status.ruleset, status.no_new_privs
-        );
-    }
-    Ok(())
-}
-
-/// Hidden internal trampoline (`__sandbox-exec`) that enforces Landlock FS+Net isolation
-/// before `exec()`ing `/usr/bin/prlimit ... -- <bin> <args...>`.
-pub fn run_sandbox_trampoline(args: &[String]) -> Result<u8, VerifierError> {
-    let mut rw_dirs: Vec<PathBuf> = Vec::new();
-    let mut ro_paths: Vec<PathBuf> = Vec::new();
-    let mut strict: Option<bool> = None;
-    let mut split_idx: Option<usize> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--rw" => {
-                i += 1;
-                let val = args.get(i).ok_or_else(|| {
-                    VerifierError::InvalidConfig("missing path after --rw".into())
-                })?;
-                rw_dirs.push(PathBuf::from(val));
-            }
-            "--ro" => {
-                i += 1;
-                let val = args.get(i).ok_or_else(|| {
-                    VerifierError::InvalidConfig("missing path after --ro".into())
-                })?;
-                ro_paths.push(PathBuf::from(val));
-            }
-            "--mode" => {
-                i += 1;
-                let val = args.get(i).ok_or_else(|| {
-                    VerifierError::InvalidConfig("missing value after --mode".into())
-                })?;
-                strict = Some(match val.as_str() {
-                    "strict" => true,
-                    "auto" => false,
-                    other => {
-                        return Err(VerifierError::InvalidConfig(
-                            format!("invalid __sandbox-exec --mode '{other}'").into(),
-                        ));
-                    }
-                });
-            }
-            "--" => {
-                split_idx = Some(i + 1);
-                break;
-            }
-            other => {
-                return Err(VerifierError::InvalidConfig(
-                    format!("unknown flag '{other}' in __sandbox-exec").into(),
-                ));
-            }
-        }
-        i += 1;
-    }
-
-    let strict_mode = strict.ok_or_else(|| {
-        VerifierError::InvalidConfig("missing --mode in __sandbox-exec".into())
-    })?;
-    if rw_dirs.is_empty() {
-        return Err(VerifierError::InvalidConfig(
-            "missing --rw in __sandbox-exec".into(),
-        ));
-    }
-    let cmd_start = split_idx.ok_or_else(|| {
-        VerifierError::InvalidConfig("missing '--' separator in __sandbox-exec".into())
-    })?;
-    let cmd_slice = args.get(cmd_start..).filter(|s| !s.is_empty()).ok_or_else(|| {
-        VerifierError::InvalidConfig("missing target command after '--' in __sandbox-exec".into())
-    })?;
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Err(err) = apply_landlock(&rw_dirs, &ro_paths, strict_mode) {
-            eprintln!("sandbox preflight failed: {err}");
-            return Ok(SANDBOX_PREFLIGHT_EXIT_CODE);
-        }
-        let mut cmd = Command::new(&cmd_slice[0]);
-        cmd.args(&cmd_slice[1..]);
-        let err = cmd.exec();
-        Err(VerifierError::Io {
-            path: PathBuf::from(&cmd_slice[0]),
-            source: err,
-        })
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (rw_dirs, ro_paths, strict_mode, cmd_slice);
-        Err(VerifierError::PreflightFailed(
-            "__sandbox-exec requires Linux Landlock".into(),
-        ))
-    }
-}
-
 /// Runs `bin` inside Landlock (on Linux when `Auto`/`Strict`), `prlimit`, `env_clear()`,
 /// isolated `PATH`/`HOME`/`LEAN_PATH`, bounded `256 KiB` pipe readers, and pre-reap `-pgid` `SIGKILL` watchdog.
 pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
@@ -576,6 +373,7 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         ));
     }
 
+    policy.validate_bounds()?;
     let timeout_ms = policy.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
     let cpu_secs = (timeout_ms / 1000).max(2) + 5;
     let nofile = policy
@@ -597,18 +395,28 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         p_args
     };
 
-    if scratch_dir.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(VerifierError::UnsafeFile {
-            path: scratch_dir.to_path_buf(),
-            reason: "parent-directory '..' traversal forbidden in scratch_dir".into(),
-        });
+    let scratch_canon = validate_no_symlink_dir(scratch_dir, "scratch_dir")?;
+    let bin_canon = validate_executable_candidate(bin)?;
+    let mut validated_ro_paths: Vec<PathBuf> = Vec::with_capacity(policy.extra_ro_paths.len());
+    for ro in &policy.extra_ro_paths {
+        match validate_no_symlink_ro_path(ro, true)? {
+            Some(ro_canon) => validated_ro_paths.push(ro_canon),
+            None => validated_ro_paths.push(ro.clone()),
+        }
     }
     // Default `rlimit_nproc` is `None` (caller opt-in) because Lean 4 / Lake worker threads
     // share the process user's RLIMIT_NPROC quota and a low static cap causes flaky pthread EAGAIN.
-    let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
+    //
+    // Security note (`#![forbid(unsafe_code)]`): `fexecve(2)` requires `unsafe` FFI and is forbidden
+    // across this crate; we harden `/usr/bin/prlimit` in safe Rust via `validate_system_root_executable`
+    // (canonical non-symlink path, root-owned `uid == 0`, non-group/world-writable, non-setuid/setgid)
+    // paired with `O_NOFOLLOW` pre/post-execution SHA-256 parity checks.
+    // Note also that `SandboxIsolation::Strict` can never degrade to `RlimitOnly` — it fails closed
+    // on non-Linux, exit code 78 (`SANDBOX_PREFLIGHT_EXIT_CODE`), or non-`FullyEnforced` Landlock.
+    let prlimit_bin = validate_system_root_executable(Path::new("/usr/bin/prlimit"))?;
     let prlimit_sha_pre =
         crate::sha256::sha256_file_safe(&prlimit_bin, crate::sha256::MAX_TOOLCHAIN_BIN_BYTES)?;
-    let mut inner_args = build_prlimit_args(bin);
+    let mut inner_args = build_prlimit_args(&bin_canon);
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
     let (mut cmd, trampoline_guard): (Command, Option<(PathBuf, Box<str>)>) = {
@@ -628,7 +436,7 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                 let mut c = Command::new(&trampoline);
                 c.arg("__sandbox-exec")
                     .arg("--rw")
-                    .arg(scratch_dir);
+                    .arg(&scratch_canon);
                 let toolchain_root_raw = policy
                     .lean_bin
                     .parent()
@@ -640,31 +448,10 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                                 .into(),
                         )
                     })?;
-                if toolchain_root_raw
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir))
-                {
-                    return Err(VerifierError::UnsafeFile {
-                        path: toolchain_root_raw.to_path_buf(),
-                        reason: "parent-directory '..' traversal forbidden in toolchain_root"
-                            .into(),
-                    });
-                }
-                let toolchain_root = fs::canonicalize(toolchain_root_raw).map_err(|source| {
-                    VerifierError::Io {
-                        path: toolchain_root_raw.to_path_buf(),
-                        source,
-                    }
-                })?;
+                let toolchain_root =
+                    validate_no_symlink_dir(toolchain_root_raw, "toolchain_root")?;
                 c.arg("--ro").arg(&toolchain_root);
-                for ro in &policy.extra_ro_paths {
-                    if ro.components().any(|c| matches!(c, Component::ParentDir)) {
-                        return Err(VerifierError::UnsafeFile {
-                            path: ro.clone(),
-                            reason: "parent-directory '..' traversal forbidden in extra_ro_paths"
-                                .into(),
-                        });
-                    }
+                for ro in &validated_ro_paths {
                     c.arg("--ro").arg(ro);
                 }
                 c.arg("--mode").arg(mode_str).arg("--").arg(&prlimit_bin);
@@ -680,11 +467,11 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
     };
 
     cmd.args(&inner_args)
-        .current_dir(scratch_dir)
+        .current_dir(&scratch_canon)
         .env_clear()
         .env("PATH", env_path_dir)
-        .env("HOME", scratch_dir.join("empty_home"))
-        .env("LEAN_PATH", scratch_dir)
+        .env("HOME", scratch_canon.join("empty_home"))
+        .env("LEAN_PATH", &scratch_canon)
         .env("LEAN_ABORT_ON_PANIC", "1")
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
