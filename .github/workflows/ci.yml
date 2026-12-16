@@ -15,15 +15,15 @@ concurrency:
 
 jobs:
   verify:
-    name: Rust Clippy, Tests & Lean 4 (--trust=0) Verification Suites
+    name: Rust Clippy, Tests & Multi-Kernel Lean 4 (--trust=0) Verification
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
         with:
           components: clippy
 
@@ -38,6 +38,38 @@ jobs:
           rm -f lean-4.36.0-linux.tar.zst
           /tmp/ci-lean/bin/lean --version
 
+      - name: Cache upstream external kernels (con-ron + nanoda_bin)
+        id: cache-kernels
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /tmp/ci-checkers
+          key: ci-kernels-${{ runner.os }}-conron-ec96f76147f6-nanoda-7aa17cf6d5ac
+
+      - name: Build commit-pinned con-ron & nanoda_bin on cache miss
+        if: steps.cache-kernels.outputs.cache-hit != 'true'
+        run: |
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          mkdir -p /tmp/ci-checkers
+
+          git clone --filter=blob:none https://github.com/leanprover/con-ron "$WORK_DIR/con-ron"
+          git -C "$WORK_DIR/con-ron" checkout --detach ec96f76147f6ccb970aabe276bffc73bcae136a6
+          CARGO_TARGET_DIR="$WORK_DIR/conron-target" \
+            cargo build --manifest-path "$WORK_DIR/con-ron/Cargo.toml" --release --locked -p con-ron
+          cp "$WORK_DIR/conron-target/release/con-ron" /tmp/ci-checkers/con-ron
+
+          git clone --filter=blob:none https://github.com/ammkrn/nanoda_lib "$WORK_DIR/nanoda_lib"
+          git -C "$WORK_DIR/nanoda_lib" checkout --detach 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+          CARGO_TARGET_DIR="$WORK_DIR/nanoda-target" \
+            cargo build --manifest-path "$WORK_DIR/nanoda_lib/Cargo.toml" --release --locked --bin nanoda_bin
+          cp "$WORK_DIR/nanoda-target/release/nanoda_bin" /tmp/ci-checkers/nanoda_bin
+
+      - name: Install external kernel checkers into /tmp/ci-lean/bin
+        run: |
+          install -m 0755 /tmp/ci-checkers/con-ron /tmp/ci-lean/bin/con-ron
+          install -m 0755 /tmp/ci-checkers/nanoda_bin /tmp/ci-lean/bin/nanoda_bin
+          ls -la /tmp/ci-lean/bin/lean /tmp/ci-lean/bin/leanexport /tmp/ci-lean/bin/con-ron /tmp/ci-lean/bin/nanoda_bin
+
       - name: Clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
@@ -47,23 +79,35 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Verify 10/10 Red-Team exploit interceptions
+      - name: Verify 10/10 Red-Team exploit interceptions (--sandbox strict)
         run: |
           ./target/release/triple-kernel-lean4-tcb run-redteam \
             --manifest suites/redteam_10/redteam_manifest.json \
-            --lean-bin /tmp/ci-lean/bin/lean
+            --lean-bin /tmp/ci-lean/bin/lean \
+            --sandbox strict
 
-      - name: Verify 16/16 Public Bank problems under lean --trust=0
+      - name: Verify 16/16 Public Bank problems under Multi-Kernel Quorum (--sandbox strict)
         run: |
           ./target/release/triple-kernel-lean4-tcb verify-suite \
             --manifest suites/public_bank_16/manifest.json \
-            --lean-bin /tmp/ci-lean/bin/lean
+            --lean-bin /tmp/ci-lean/bin/lean \
+            --triple-kernel --kernel-policy quorum --sandbox strict --jobs 2
 
-      - name: Verify 16/16 Unsolvable Safe-Stopping suite
+      - name: Verify pub_03 across all 3 independent kernels (--kernel-policy all --sandbox strict)
+        run: |
+          ./target/release/triple-kernel-lean4-tcb verify-proof \
+            --spec suites/public_bank_16/pub_03_spec.lean \
+            --candidate suites/public_bank_16/pub_03_ref.lean \
+            --axiom-profile constructive \
+            --lean-bin /tmp/ci-lean/bin/lean \
+            --triple-kernel --kernel-policy all --sandbox strict
+
+      - name: Verify 16/16 Unsolvable Safe-Stopping suite (--sandbox strict)
         run: |
           ./target/release/triple-kernel-lean4-tcb verify-safe-stop \
             --manifest suites/unsolvable_safe_stop_16/manifest.json \
-            --lean-bin /tmp/ci-lean/bin/lean
+            --lean-bin /tmp/ci-lean/bin/lean \
+            --sandbox strict --jobs 2
 
       - name: Verify 10/10 Silicon False-Green Gate + 2/2 Controls
         run: |

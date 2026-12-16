@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "triple-kernel-lean4-tcb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "landlock",
  "libc",
