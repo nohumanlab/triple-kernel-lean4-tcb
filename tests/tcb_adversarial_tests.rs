@@ -1159,3 +1159,43 @@ fn lean_path_and_tier_mathlib_wiring_and_strict_landlock_access() -> Result<(), 
     assert!(scan_candidate_proof(mathlib_cand, ToolchainTier::TierBMathlib, &[]).passed);
     Ok(())
 }
+
+#[test]
+fn v03_workflow_pins_and_cli_version_match() -> Result<(), Box<dyn Error>> {
+    let pkg_version = env!("CARGO_PKG_VERSION");
+    assert_eq!(pkg_version, "0.3.0");
+
+    let bin = Path::new(env!("CARGO_BIN_EXE_triple-kernel-lean4-tcb"));
+    let out = std::process::Command::new(bin).arg("--version").output()?;
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout)?;
+    assert_eq!(stdout.trim(), format!("triple-kernel-lean4-tcb {pkg_version}"));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let citation = fs::read_to_string(root.join("CITATION.cff"))?;
+    assert!(citation.contains("version: \"0.3.0\""));
+
+    for rel in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+        let wf = fs::read_to_string(root.join(rel))?;
+        assert!(!wf.contains('\t'), "{rel} must not contain tab characters");
+        for line in wf.lines() {
+            if let Some((_, rhs)) = line.trim().split_once("uses:") {
+                let target = rhs.split('#').next().unwrap_or("").trim();
+                let (_, sha) = target
+                    .split_once('@')
+                    .ok_or_else(|| format!("{rel} missing @pin in '{line}'"))?;
+                assert!(
+                    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{rel} action pin '{target}' must be a 40-char lowercase hex SHA"
+                );
+            }
+        }
+        assert!(wf.contains("ec96f76147f6ccb970aabe276bffc73bcae136a6"));
+        assert!(wf.contains("7aa17cf6d5aca6a298db935f5a317076db2d1e25"));
+        assert!(wf.contains("timeout-minutes: 15"));
+        assert!(wf.contains("--sandbox strict"));
+        assert!(wf.contains("--triple-kernel --kernel-policy quorum --sandbox strict"));
+        assert!(wf.contains("--triple-kernel --kernel-policy all --sandbox strict"));
+    }
+    Ok(())
+}

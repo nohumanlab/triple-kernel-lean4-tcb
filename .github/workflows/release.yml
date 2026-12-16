@@ -18,14 +18,15 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Install Lean 4.36.0 (SHA-256 verified)
+        timeout-minutes: 5
         run: |
           command -v zstd >/dev/null 2>&1 || { echo "zstd is required on runner" >&2; exit 1; }
-          curl -fsSL -o lean-4.36.0-linux.tar.zst \
+          curl --connect-timeout 30 --max-time 240 -fsSL -o lean-4.36.0-linux.tar.zst \
             https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
           echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  lean-4.36.0-linux.tar.zst" | sha256sum -c -
           mkdir -p /tmp/ci-lean
@@ -42,6 +43,7 @@ jobs:
 
       - name: Build commit-pinned con-ron & nanoda_bin on cache miss
         if: steps.cache-kernels.outputs.cache-hit != 'true'
+        timeout-minutes: 15
         run: |
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "$WORK_DIR"' EXIT
