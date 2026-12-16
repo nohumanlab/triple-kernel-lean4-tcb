@@ -17,9 +17,9 @@ use crate::harness::{
 use crate::lexer::{scan_candidate_proof, StaticScanReport, ToolchainTier};
 use crate::sandbox::{
     base_lean_flags, resolve_lean_binary, run_sandboxed_lean, sanitize_diagnostics,
-    validate_lean_paths, SandboxIsolation, SandboxPolicy, ScratchDirGuard, DEFAULT_LEAN_MEM_MB,
-    DEFAULT_MAX_HEARTBEATS, DEFAULT_MAX_REC_DEPTH, DEFAULT_RLIMIT_AS_BYTES,
-    DEFAULT_RLIMIT_FSIZE_BYTES, DEFAULT_RLIMIT_NOFILE, DEFAULT_TIMEOUT_MS, DEFAULT_TOOLCHAIN_DIR,
+    SandboxIsolation, SandboxPolicy, ScratchDirGuard, DEFAULT_LEAN_MEM_MB, DEFAULT_MAX_HEARTBEATS,
+    DEFAULT_MAX_REC_DEPTH, DEFAULT_RLIMIT_AS_BYTES, DEFAULT_RLIMIT_FSIZE_BYTES,
+    DEFAULT_RLIMIT_NOFILE, DEFAULT_TIMEOUT_MS, DEFAULT_TOOLCHAIN_DIR,
 };
 use crate::sha256::{
     random_nonce_hex, read_utf8_safe, sha256_file_safe, sha256_hex, MAX_CANDIDATE_BYTES,
@@ -216,7 +216,6 @@ fn make_sandbox_policy(
     ov: RunOverrides,
 ) -> Result<SandboxPolicy, VerifierError> {
     let lean_bin = resolve_lean_binary(cfg.lean_bin.as_deref())?;
-    let lean_paths = validate_lean_paths(&cfg.lean_paths)?;
     let effective_jobs = cfg.jobs.clamp(MIN_JOBS, MAX_JOBS);
     let policy = SandboxPolicy {
         lean_bin,
@@ -231,7 +230,7 @@ fn make_sandbox_policy(
         rlimit_nproc: cfg.rlimit_nproc,
         sandbox_isolation: cfg.sandbox_isolation,
         extra_ro_paths: cfg.extra_ro_paths.clone(),
-        lean_paths,
+        lean_paths: cfg.lean_paths.clone(),
         leanexport_bin: cfg.leanexport_bin.clone(),
         conron_bin: cfg.conron_bin.clone(),
         nanoda_bin: cfg.nanoda_bin.clone(),

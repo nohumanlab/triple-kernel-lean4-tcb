@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::dlp::scan_dlp_markers;
 use crate::tokenizer::{extract_witness_from_tokens, tokenize_lean4, LexToken};
 
+pub const MAX_DELIM_DEPTH: usize = 512;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolchainTier {
@@ -378,6 +380,15 @@ pub fn scan_candidate_proof(
             }
             LexToken::Symbol(c) => {
                 if let Some(closer) = matching_closer(*c) {
+                    if delim_stack.len() >= MAX_DELIM_DEPTH {
+                        reasons.push(
+                            format!(
+                                "STATIC_DELIM_DEPTH_EXCEEDED: delimiter nesting exceeds {MAX_DELIM_DEPTH}"
+                            )
+                            .into(),
+                        );
+                        break;
+                    }
                     delim_stack.push(closer);
                 } else if matches!(c, ')' | '}' | ']' | '⟩') && delim_stack.pop() != Some(*c) {
                     saw_unbalanced_delim = true;

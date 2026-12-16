@@ -958,6 +958,18 @@ fn lexer_allows_expression_binders_and_blocks_command_keywords() {
         let bad = scan_candidate_proof(src, ToolchainTier::TierACore, &[]);
         assert!(!bad.passed, "command exploit #{idx} unexpectedly passed");
     }
+
+    let deep_parens = format!(
+        "import Spec\nnamespace CandidateProof\ndef x : Nat := {}0{}\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "(".repeat(600),
+        ")".repeat(600)
+    );
+    let deep_rep = scan_candidate_proof(&deep_parens, ToolchainTier::TierACore, &[]);
+    assert!(!deep_rep.passed);
+    assert!(deep_rep
+        .reasons
+        .iter()
+        .any(|r| r.contains("STATIC_DELIM_DEPTH_EXCEEDED")));
 }
 
 #[cfg(unix)]
