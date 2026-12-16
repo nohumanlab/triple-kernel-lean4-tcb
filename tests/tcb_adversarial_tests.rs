@@ -1,10 +1,12 @@
 use std::borrow::Cow;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use triple_kernel_lean4_tcb::dlp::scan_dlp_markers;
+use triple_kernel_lean4_tcb::error::VerifierError;
 use triple_kernel_lean4_tcb::falsifier::{run_falsifier, BoundCheckSpec};
 use triple_kernel_lean4_tcb::harness::{
     build_verify_harness_with_witness_mode, detect_witness_valid_binding,
@@ -370,12 +372,83 @@ fn ndjson_type_audit_enforces_target_type_level_params_and_def_origin() -> Resul
     Ok(())
 }
 
+/// Test-only ordered non-symlink POSIX shell paths (prod harness only runs Lean/checkers).
+#[cfg(unix)]
+const POSIX_SHELL_CANDIDATES: &[&str] = &[
+    "/usr/bin/dash",
+    "/usr/bin/bash",
+    "/bin/dash",
+    "/bin/bash",
+    "/bin/sh",
+];
+
+#[cfg(unix)]
+const POSIX_SHELL_ERR: &str =
+    "NO_NON_SYMLINK_POSIX_SHELL: fail-closed (will not silently skip sandbox tests)";
+
+#[cfg(target_os = "linux")]
+const POSIX_READ_FILE_SCRIPT: &str =
+    "{ while IFS= read -r line; do printf '%s\\n' \"$line\"; done; if [ -n \"$line\" ]; then printf '%s' \"$line\"; fi; } < \"$1\"";
+
+#[cfg(target_os = "linux")]
+const POSIX_TRUNCATE_FILE_SCRIPT: &str = ": > \"$1\"";
+
+#[cfg(target_os = "linux")]
+const POSIX_PRINT_LEAN_PATH_SCRIPT: &str = "printf 'LEAN_PATH=%s\\n' \"$LEAN_PATH\"";
+
+#[cfg(unix)]
+const POSIX_EXIT_ZERO_SCRIPT: &str = "exit 0";
+
+/// Resolves a verified root-owned, non-symlink POSIX shell whose root directory passes
+/// `validate_no_symlink_dir`; `run_sandboxed_bin` re-validates `bin` before execution.
+#[cfg(unix)]
+fn resolve_non_symlink_shell_from(candidates: &[&str]) -> Result<PathBuf, VerifierError> {
+    for cand in candidates {
+        let Ok(verified) = validate_system_root_executable(Path::new(cand)) else {
+            continue;
+        };
+        if verified
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| validate_no_symlink_dir(root, "toolchain_root").is_ok())
+        {
+            return Ok(verified);
+        }
+    }
+    Err(VerifierError::PreflightFailed(POSIX_SHELL_ERR.into()))
+}
+
+#[cfg(unix)]
+fn resolve_non_symlink_shell() -> Result<PathBuf, VerifierError> {
+    resolve_non_symlink_shell_from(POSIX_SHELL_CANDIDATES)
+}
+
+#[cfg(unix)]
+fn run_shell_script(
+    shell_bin: &Path,
+    script: &str,
+    arg: Option<&OsStr>,
+    scratch_dir: &Path,
+    policy: &SandboxPolicy,
+) -> Result<CmdResult, VerifierError> {
+    let shell_dir = shell_bin.parent().ok_or_else(|| {
+        VerifierError::PreflightFailed("missing shell parent dir".into())
+    })?;
+    let mut args = vec![OsStr::new("-c"), OsStr::new(script)];
+    if let Some(a) = arg {
+        args.push(OsStr::new("_"));
+        args.push(a);
+    }
+    run_sandboxed_bin(shell_bin, &args, shell_dir, scratch_dir, policy, None)
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dyn Error>> {
     // Ensure Cargo builds the binary target used as the __sandbox-exec trampoline.
     let _trampoline_bin = Path::new(env!("CARGO_BIN_EXE_triple-kernel-lean4-tcb"));
 
+    let shell = resolve_non_symlink_shell()?;
     let scratch_td = TempDir::new()?;
     let outside_td = TempDir::new()?;
     let allowed_file = scratch_td.path().join("allowed.txt");
@@ -383,7 +456,7 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
     fs::write(&allowed_file, "inside_ok\n")?;
     fs::write(&sibling_file, "outside_secret\n")?;
 
-    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    let mut policy = SandboxPolicy::with_lean_bin(shell.clone());
     policy.serialize_workers = false;
     policy.rlimit_as_bytes = 2 * 1024 * 1024 * 1024;
     policy.rlimit_fsize_bytes = 16 * 1024 * 1024;
@@ -391,24 +464,46 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
     policy.sandbox_isolation = SandboxIsolation::Strict;
     policy.timeout_ms = 5_000;
 
-    let ok_res = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[allowed_file.as_os_str()],
-        Path::new("/bin"),
+    let ok_res = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(allowed_file.as_os_str()),
         scratch_td.path(),
         &policy,
-        None,
     )?;
     assert_eq!(ok_res.exit_code, Some(0), "stderr: {}", ok_res.stderr);
     assert_eq!(ok_res.stdout, "inside_ok\n");
 
-    let denied_res = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[sibling_file.as_os_str()],
-        Path::new("/bin"),
+    let empty_file = scratch_td.path().join("empty.txt");
+    fs::write(&empty_file, "")?;
+    let empty_res = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(empty_file.as_os_str()),
         scratch_td.path(),
         &policy,
-        None,
+    )?;
+    assert_eq!(empty_res.exit_code, Some(0), "stderr: {}", empty_res.stderr);
+    assert_eq!(empty_res.stdout, "");
+
+    let no_nl_file = scratch_td.path().join("no_nl.txt");
+    fs::write(&no_nl_file, "no_nl")?;
+    let no_nl_res = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(no_nl_file.as_os_str()),
+        scratch_td.path(),
+        &policy,
+    )?;
+    assert_eq!(no_nl_res.exit_code, Some(0), "stderr: {}", no_nl_res.stderr);
+    assert_eq!(no_nl_res.stdout, "no_nl");
+
+    let denied_res = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(sibling_file.as_os_str()),
+        scratch_td.path(),
+        &policy,
     )?;
     assert_ne!(denied_res.exit_code, Some(0));
     assert!(
@@ -420,24 +515,22 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
     // Extra RO path allows read, blocks write, and missing extra RO path fails closed via exit code 78.
     let mut ro_policy = policy.clone();
     ro_policy.extra_ro_paths.push(sibling_file.clone());
-    let ro_read = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[sibling_file.as_os_str()],
-        Path::new("/bin"),
+    let ro_read = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(sibling_file.as_os_str()),
         scratch_td.path(),
         &ro_policy,
-        None,
     )?;
     assert_eq!(ro_read.exit_code, Some(0), "stderr: {}", ro_read.stderr);
     assert_eq!(ro_read.stdout, "outside_secret\n");
 
-    let ro_write_denied = run_sandboxed_bin(
-        Path::new("/usr/bin/tee"),
-        &[sibling_file.as_os_str()],
-        Path::new("/usr/bin"),
+    let ro_write_denied = run_shell_script(
+        &shell,
+        POSIX_TRUNCATE_FILE_SCRIPT,
+        Some(sibling_file.as_os_str()),
         scratch_td.path(),
         &ro_policy,
-        None,
     )?;
     assert_ne!(ro_write_denied.exit_code, Some(0));
     assert!(
@@ -450,13 +543,12 @@ fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dy
     missing_ro_policy
         .extra_ro_paths
         .push(outside_td.path().join("does_not_exist.txt"));
-    let preflight_err = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[allowed_file.as_os_str()],
-        Path::new("/bin"),
+    let preflight_err = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(allowed_file.as_os_str()),
         scratch_td.path(),
         &missing_ro_policy,
-        None,
     )
     .unwrap_err();
     assert!(preflight_err.to_string().contains("LANDLOCK_RO_MISSING"));
@@ -620,32 +712,74 @@ fn a04_rejects_symlinks_and_parent_traversal_in_scratch_and_extra_ro() -> Result
     assert!(validate_no_symlink_ro_path(&broken_sym, true).is_err());
     assert!(validate_no_symlink_ro_path(&real_dir.join("../real_dir/data.txt"), true).is_err());
 
-    // End-to-end run_sandboxed_bin also rejects symlink scratch_dir and symlink extra_ro_paths.
-    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    // End-to-end run_sandboxed_bin also rejects symlink scratch_dir, symlink extra_ro_paths, and symlink bin.
+    let shell = resolve_non_symlink_shell()?;
+    let mut policy = SandboxPolicy::with_lean_bin(shell.clone());
     policy.serialize_workers = false;
     policy.sandbox_isolation = SandboxIsolation::RlimitOnly;
-    let err_scratch = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[real_file.as_os_str()],
-        Path::new("/bin"),
+    let err_scratch = run_shell_script(
+        &shell,
+        POSIX_EXIT_ZERO_SCRIPT,
+        None,
         &sym_dir,
         &policy,
-        None,
     )
     .unwrap_err();
-    assert!(err_scratch.to_string().contains("symlink"));
+    assert!(matches!(err_scratch, VerifierError::UnsafeFile { .. }));
+    let err_scratch_msg = err_scratch.to_string();
+    assert!(
+        err_scratch_msg.contains("scratch_dir") && err_scratch_msg.contains("symlink"),
+        "unexpected err_scratch: {err_scratch_msg}"
+    );
 
     policy.extra_ro_paths.push(sym_file);
-    let err_ro = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[real_file.as_os_str()],
-        Path::new("/bin"),
+    let err_ro = run_shell_script(
+        &shell,
+        POSIX_EXIT_ZERO_SCRIPT,
+        None,
         &real_dir,
         &policy,
-        None,
     )
     .unwrap_err();
-    assert!(err_ro.to_string().contains("symlink"));
+    assert!(matches!(err_ro, VerifierError::UnsafeFile { .. }));
+    let err_ro_msg = err_ro.to_string();
+    assert!(
+        err_ro_msg.contains("extra_ro_paths") && err_ro_msg.contains("symlink"),
+        "unexpected err_ro: {err_ro_msg}"
+    );
+
+    let sym_exec = td.path().join("sym_shell");
+    symlink(&shell, &sym_exec)?;
+    let mut clean_policy = SandboxPolicy::with_lean_bin(shell.clone());
+    clean_policy.serialize_workers = false;
+    clean_policy.sandbox_isolation = SandboxIsolation::RlimitOnly;
+    let err_exec = run_shell_script(
+        &sym_exec,
+        POSIX_EXIT_ZERO_SCRIPT,
+        None,
+        &real_dir,
+        &clean_policy,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err_exec, VerifierError::UnsafeFile { path, reason } if path == &sym_exec && reason.contains("symlink")),
+        "unexpected err_exec: {err_exec}"
+    );
+    let sym_exec_str = sym_exec.to_string_lossy().into_owned();
+    assert!(matches!(
+        resolve_non_symlink_shell_from(&[sym_exec_str.as_str()]),
+        Err(VerifierError::PreflightFailed(_))
+    ));
+    assert!(matches!(
+        resolve_non_symlink_shell_from(&[]),
+        Err(VerifierError::PreflightFailed(_))
+    ));
+    let missing_path = td.path().join("does_not_exist_shell");
+    let missing_str = missing_path.to_string_lossy();
+    assert!(matches!(
+        resolve_non_symlink_shell_from(&[missing_str.as_ref()]),
+        Err(VerifierError::PreflightFailed(_))
+    ));
     Ok(())
 }
 
@@ -1109,12 +1243,13 @@ fn live_multi_kernel_quorum_quad_and_parallel_pool_when_toolchain_present(
 #[test]
 fn lean_path_and_tier_mathlib_wiring_and_strict_landlock_access() -> Result<(), Box<dyn Error>> {
     let _trampoline_bin = Path::new(env!("CARGO_BIN_EXE_triple-kernel-lean4-tcb"));
+    let shell = resolve_non_symlink_shell()?;
     let scratch_td = TempDir::new()?;
     let lib_td = TempDir::new()?;
     let lib_file = lib_td.path().join("helper.olean");
     fs::write(&lib_file, "olean_stub\n")?;
 
-    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    let mut policy = SandboxPolicy::with_lean_bin(shell.clone());
     policy.serialize_workers = false;
     policy.rlimit_as_bytes = 2 * 1024 * 1024 * 1024;
     policy.rlimit_fsize_bytes = 16 * 1024 * 1024;
@@ -1122,13 +1257,12 @@ fn lean_path_and_tier_mathlib_wiring_and_strict_landlock_access() -> Result<(), 
     policy.sandbox_isolation = SandboxIsolation::Strict;
     policy.lean_paths.push(lib_td.path().to_path_buf());
 
-    let res = run_sandboxed_bin(
-        Path::new("/usr/bin/env"),
-        &[] as &[&std::ffi::OsStr],
-        Path::new("/usr/bin"),
+    let res = run_shell_script(
+        &shell,
+        POSIX_PRINT_LEAN_PATH_SCRIPT,
+        None,
         scratch_td.path(),
         &policy,
-        None,
     )?;
     assert_eq!(res.exit_code, Some(0), "stderr: {}", res.stderr);
     let expected_suffix = format!(":{}", lib_td.path().display());
@@ -1138,13 +1272,12 @@ fn lean_path_and_tier_mathlib_wiring_and_strict_landlock_access() -> Result<(), 
         res.stdout
     );
 
-    let read_res = run_sandboxed_bin(
-        Path::new("/bin/cat"),
-        &[lib_file.as_os_str()],
-        Path::new("/bin"),
+    let read_res = run_shell_script(
+        &shell,
+        POSIX_READ_FILE_SCRIPT,
+        Some(lib_file.as_os_str()),
         scratch_td.path(),
         &policy,
-        None,
     )?;
     assert_eq!(read_res.exit_code, Some(0), "stderr: {}", read_res.stderr);
     assert_eq!(read_res.stdout, "olean_stub\n");
