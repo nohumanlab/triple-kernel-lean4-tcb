@@ -529,7 +529,8 @@ fn verify_candidate_inner(
 }
 
 /// Executes `f` across `items` on a bounded `std::thread::scope` pool (`1..=16` workers),
-/// preserving exact manifest index order in the returned vector.
+/// preserving exact manifest index order in the returned vector. Each worker's Lean/external
+/// subprocesses are individually time-bounded by `SandboxPolicy::timeout_ms` + `-pgid` `SIGKILL`.
 pub(crate) fn run_bounded_pool<T, R, F>(
     items: &[T],
     jobs: usize,
@@ -685,4 +686,17 @@ pub fn run_redteam_manifest(
         total_wall_ms: t0.elapsed().as_millis() as u64,
         cases,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_bounded_pool;
+
+    #[test]
+    fn bounded_pool_preserves_manifest_order_under_concurrency() {
+        let items: Vec<usize> = (0..16).collect();
+        let out = run_bounded_pool(&items, 4, |&x| Ok(x * 10 + 1)).unwrap();
+        let expected: Vec<usize> = (0..16).map(|x| x * 10 + 1).collect();
+        assert_eq!(out, expected);
+    }
 }

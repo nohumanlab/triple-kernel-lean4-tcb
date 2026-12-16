@@ -27,8 +27,9 @@ pub use ndjson::{
     parse_nanoda_checked_declarations, DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES,
     MAX_COMPILE_EXCERPT_BYTES, MAX_NAME_CHAIN_DEPTH, MAX_NAME_HEAP_BYTES, MAX_NDJSON_LINE_BYTES,
     MAX_NDJSON_RECORD_LINES, MAX_TRACKED_CONST_EXPRS, MAX_TRACKED_NAMES, MIN_ACCEPTED_DECLS,
-    MIN_EXPORT_BYTES, MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES,
-    NdjsonAuditOutcome,
+    MIN_CONLECHE_ACCEPTED_DECLS, MIN_CONRON_ACCEPTED_DECLS, MIN_EXPORT_BYTES,
+    MIN_NAME_HEAP_BYTES, MIN_NANODA_CHECKED_DECLS, MIN_NDJSON_LINE_BYTES,
+    MIN_NDJSON_RECORD_LINES, NdjsonAuditOutcome,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,7 +391,7 @@ fn run_triple_kernel_with_bins(
         None,
     )?;
     let cr_out = format!("{}\n{}", cr_res.stdout, cr_res.stderr);
-    let cr_decls = parse_conron_accepted_declarations(&cr_out, MIN_ACCEPTED_DECLS);
+    let cr_decls = parse_conron_accepted_declarations(&cr_out, MIN_CONRON_ACCEPTED_DECLS);
     let cr_status = classify_kernel_verdict(&cr_res, cr_decls);
     let cr_passed = cr_status == KernelVerdict::Accepted;
     let cr_reason = format_kernel_outcome_reason(
@@ -432,7 +433,7 @@ fn run_triple_kernel_with_bins(
         None,
     )?;
     let n_out = format!("{}\n{}", n_res.stdout, n_res.stderr);
-    let n_decls = parse_nanoda_checked_declarations(&n_out, MIN_ACCEPTED_DECLS);
+    let n_decls = parse_nanoda_checked_declarations(&n_out, MIN_NANODA_CHECKED_DECLS);
     let n_status = classify_kernel_verdict(&n_res, n_decls);
     let n_passed = n_status == KernelVerdict::Accepted;
     let n_reason = format_kernel_outcome_reason(
@@ -458,7 +459,7 @@ fn run_triple_kernel_with_bins(
             None,
         )?;
         let cl_out = format!("{}\n{}", cl_res.stdout, cl_res.stderr);
-        let cl_decls = parse_conleche_accepted_declarations(&cl_out, MIN_ACCEPTED_DECLS);
+        let cl_decls = parse_conleche_accepted_declarations(&cl_out, MIN_CONLECHE_ACCEPTED_DECLS);
         let cl_status = classify_kernel_verdict(&cl_res, cl_decls);
         let cl_passed = cl_status == KernelVerdict::Accepted;
         let cl_reason = format_kernel_outcome_reason(

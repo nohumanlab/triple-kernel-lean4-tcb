@@ -31,7 +31,8 @@ use triple_kernel_lean4_tcb::triple_kernel::{
     extract_lean_compile_excerpt, parse_conleche_accepted_declarations,
     parse_conron_accepted_declarations, parse_nanoda_checked_declarations, KernelPolicy,
     KernelVerdict, DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES, MAX_NAME_HEAP_BYTES,
-    MAX_NDJSON_LINE_BYTES, MAX_NDJSON_RECORD_LINES, MIN_ACCEPTED_DECLS, MIN_NAME_HEAP_BYTES,
+    MAX_NDJSON_LINE_BYTES, MAX_NDJSON_RECORD_LINES, MIN_CONLECHE_ACCEPTED_DECLS,
+    MIN_CONRON_ACCEPTED_DECLS, MIN_NAME_HEAP_BYTES, MIN_NANODA_CHECKED_DECLS,
     MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES,
 };
 
@@ -730,7 +731,7 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
     assert_eq!(
         parse_conleche_accepted_declarations(
             "con-leche: accepted 1339 declarations (--verified)\n",
-            MIN_ACCEPTED_DECLS
+            MIN_CONLECHE_ACCEPTED_DECLS
         ),
         Some(1339)
     );
@@ -738,19 +739,19 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
         parse_conleche_accepted_declarations(
             &format!(
                 "con-leche: accepted {} declarations (--verified)\n",
-                MIN_ACCEPTED_DECLS
+                MIN_CONLECHE_ACCEPTED_DECLS
             ),
-            MIN_ACCEPTED_DECLS
+            MIN_CONLECHE_ACCEPTED_DECLS
         ),
-        Some(MIN_ACCEPTED_DECLS)
+        Some(MIN_CONLECHE_ACCEPTED_DECLS)
     );
     assert_eq!(
         parse_conleche_accepted_declarations(
             &format!(
                 "con-leche: accepted {} declarations (--verified)\n",
-                MIN_ACCEPTED_DECLS - 1
+                MIN_CONLECHE_ACCEPTED_DECLS - 1
             ),
-            MIN_ACCEPTED_DECLS
+            MIN_CONLECHE_ACCEPTED_DECLS
         ),
         None
     );
@@ -758,9 +759,9 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
         parse_conron_accepted_declarations(
             &format!(
                 "con-ron: accepted {} declarations (--verified)\n",
-                MIN_ACCEPTED_DECLS - 1
+                MIN_CONRON_ACCEPTED_DECLS - 1
             ),
-            MIN_ACCEPTED_DECLS
+            MIN_CONRON_ACCEPTED_DECLS
         ),
         None
     );
@@ -768,19 +769,19 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
         parse_conron_accepted_declarations(
             &format!(
                 "con-ron: accepted {} declarations (--verified)\n",
-                MIN_ACCEPTED_DECLS
+                MIN_CONRON_ACCEPTED_DECLS
             ),
-            MIN_ACCEPTED_DECLS
+            MIN_CONRON_ACCEPTED_DECLS
         ),
-        Some(MIN_ACCEPTED_DECLS)
+        Some(MIN_CONRON_ACCEPTED_DECLS)
     );
     assert_eq!(
         parse_nanoda_checked_declarations(
             &format!(
                 "Checked {} declarations with no typechecker errors in 1ms\n",
-                MIN_ACCEPTED_DECLS - 1
+                MIN_NANODA_CHECKED_DECLS - 1
             ),
-            MIN_ACCEPTED_DECLS
+            MIN_NANODA_CHECKED_DECLS
         ),
         None
     );
@@ -788,12 +789,24 @@ fn kernel_policy_quorum_and_all_verdict_classification() {
         parse_nanoda_checked_declarations(
             &format!(
                 "Checked {} declarations with no typechecker errors in 1ms\n",
-                MIN_ACCEPTED_DECLS
+                MIN_NANODA_CHECKED_DECLS
             ),
-            MIN_ACCEPTED_DECLS
+            MIN_NANODA_CHECKED_DECLS
         ),
-        Some(MIN_ACCEPTED_DECLS)
+        Some(MIN_NANODA_CHECKED_DECLS)
     );
+    // Stubbed/below-floor exit-0 checker output classifies as Error and fails Quorum.
+    let stub_conron = parse_conron_accepted_declarations(
+        "con-ron: accepted 4 declarations (--verified)\n",
+        MIN_CONRON_ACCEPTED_DECLS,
+    );
+    let stub_verdict = classify_kernel_verdict(&ok_res, stub_conron);
+    assert_eq!(stub_verdict, KernelVerdict::Error);
+    assert!(!evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        true,
+        &[stub_verdict, KernelVerdict::Accepted]
+    ));
 
     assert!(evaluate_kernel_policy(
         KernelPolicy::Quorum,
@@ -999,6 +1012,12 @@ fn live_multi_kernel_quorum_quad_and_parallel_pool_when_toolchain_present(
     assert_eq!(suite_rep.passed, 16);
     assert!(suite_rep.all_passed);
     assert_eq!(suite_rep.results[0].problem_id.as_ref(), "pub_01_logic_contrapositive");
+    let tk_01 = suite_rep.results[0]
+        .triple_kernel_report
+        .as_ref()
+        .ok_or("expected triple_kernel_report on pub_01")?;
+    assert_eq!(tk_01.conron.declarations_accepted, MIN_CONRON_ACCEPTED_DECLS);
+    assert_eq!(tk_01.nanoda_declarations, MIN_NANODA_CHECKED_DECLS);
     assert_eq!(suite_rep.results[15].problem_id.as_ref(), "pub_16_class_b_sumfree_mod13");
     Ok(())
 }
