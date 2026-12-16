@@ -46,9 +46,15 @@ fn parse_checker_decl_count(
             continue;
         };
         let num_part = if exact_suffix {
-            rest.strip_suffix(suffix)?
+            let Some(num) = rest.strip_suffix(suffix) else {
+                continue;
+            };
+            num
         } else {
-            let (num, tail) = rest.split_once(suffix)?;
+            let Some((num, tail)) = rest.split_once(suffix) else {
+                continue;
+            };
+            // Fail closed if a summary line carries an unexpected/tampered trailing clause.
             if !(tail.is_empty() || tail.starts_with(" in ") || tail.starts_with(", ")) {
                 return None;
             }
@@ -57,6 +63,7 @@ fn parse_checker_decl_count(
         let Ok(n) = num_part.trim().parse::<u64>() else {
             return None;
         };
+        // Fail closed on below-floor counts or duplicate summary lines.
         if n < min_decls || found.is_some() {
             return None;
         }

@@ -285,11 +285,7 @@ pub fn scan_candidate_proof(
                         format!("STATIC_GUILLEMET_BLOCK: guillemet '«{raw}»' forbidden").into(),
                     );
                 }
-                let mut has_dot = false;
                 for seg in raw.split('.') {
-                    if seg.len() != raw.len() {
-                        has_dot = true;
-                    }
                     let clean_seg = seg.trim_end_matches('!');
                     if ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&clean_seg)
                         || (matches!(clean_seg, "panic" | "unreachable") && seg.ends_with('!'))
@@ -299,17 +295,21 @@ pub fn scan_candidate_proof(
                         );
                     }
                 }
-                if !has_dot {
-                    let clean_raw = raw.trim_end_matches('!');
-                    if COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_raw)
-                        && !is_expression_or_binder_context(&tokens, idx, &delim_stack)
-                    {
-                        reasons.push(
-                            format!(
-                                "STATIC_FORBIDDEN_COMMAND: '{raw}' forbidden in command/ambiguous position"
-                            )
-                            .into(),
-                        );
+                let is_bare_or_malformed_dot =
+                    !raw.contains('.') || raw.split('.').any(str::is_empty);
+                if is_bare_or_malformed_dot {
+                    for seg in raw.split('.').filter(|s| !s.is_empty()) {
+                        let clean_seg = seg.trim_end_matches('!');
+                        if COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_seg)
+                            && !is_expression_or_binder_context(&tokens, idx, &delim_stack)
+                        {
+                            reasons.push(
+                                format!(
+                                    "STATIC_FORBIDDEN_COMMAND: '{raw}' forbidden in command/ambiguous position"
+                                )
+                                .into(),
+                            );
+                        }
                     }
                 }
                 if TACTIC_KEYWORDS.contains(&raw.as_ref()) {

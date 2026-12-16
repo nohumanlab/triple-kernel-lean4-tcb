@@ -165,6 +165,27 @@ fn triple_kernel_ndjson_audit_and_checker_parsers_enforce_bounds() -> Result<(),
         ),
         Some(1479)
     );
+    assert_eq!(
+        parse_nanoda_checked_declarations(
+            "Checked environment headers...\nChecked 1479 declarations with no typechecker errors in 12ms\n",
+            15
+        ),
+        Some(1479)
+    );
+    assert_eq!(
+        parse_conron_accepted_declarations(
+            "con-ron: accepted 15 declarations (--verified)\ncon-ron: accepted 16 declarations (--verified)\n",
+            5
+        ),
+        None
+    );
+    assert_eq!(
+        parse_nanoda_checked_declarations(
+            "Checked 15 declarations with no typechecker errors (bogus)\n",
+            5
+        ),
+        None
+    );
 
     let td = TempDir::new()?;
     let ndjson = td.path().join("unsafe.ndjson");
@@ -930,6 +951,8 @@ fn lexer_allows_expression_binders_and_blocks_command_keywords() {
         "import Spec\nnamespace CandidateProof\ndef bad : Nat := (1; notation \"x\" => 1)\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nnamespace CandidateProof\ndef bad : Nat := ) (prefix)\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nnamespace CandidateProof\ndef bad : Nat := (1]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\n.notation \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnotation. \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
     ];
     for (idx, src) in blocked_commands.iter().enumerate() {
         let bad = scan_candidate_proof(src, ToolchainTier::TierACore, &[]);
