@@ -11,10 +11,14 @@ use triple_kernel_lean4_tcb::harness::{
     parse_and_validate_axioms, AxiomProfile, WitnessValidBinding,
 };
 use triple_kernel_lean4_tcb::lexer::{scan_candidate_proof, ToolchainTier};
+use triple_kernel_lean4_tcb::runner::{
+    run_redteam_manifest, verify_candidate, verify_suite_manifest, VerifierConfig,
+};
 use triple_kernel_lean4_tcb::sandbox::{
-    run_sandbox_trampoline, run_sandboxed_bin, validate_no_symlink_dir, validate_no_symlink_ro_path,
-    validate_system_root_executable, SandboxIsolation, SandboxPolicy, MAX_RLIMIT_NOFILE,
-    MAX_TIMEOUT_MS, MIN_RLIMIT_NOFILE, MIN_TIMEOUT_MS,
+    resolve_lean_binary, run_sandbox_trampoline, run_sandboxed_bin, validate_lean_paths,
+    validate_no_symlink_dir, validate_no_symlink_ro_path, validate_system_root_executable,
+    CmdResult, SandboxIsolation, SandboxPolicy, MAX_RLIMIT_NOFILE, MAX_TIMEOUT_MS,
+    MIN_RLIMIT_NOFILE, MIN_TIMEOUT_MS,
 };
 use triple_kernel_lean4_tcb::sha256::{open_regular_file_safe, sha256_hex};
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
@@ -23,10 +27,12 @@ use triple_kernel_lean4_tcb::tokenizer::{
 };
 use triple_kernel_lean4_tcb::triple_kernel::{
     audit_ndjson_export_stream, audit_ndjson_export_stream_bounded,
-    audit_ndjson_export_stream_typed, extract_lean_compile_excerpt,
-    parse_conron_accepted_declarations, parse_nanoda_checked_declarations,
-    DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES, MAX_NAME_HEAP_BYTES, MAX_NDJSON_LINE_BYTES,
-    MAX_NDJSON_RECORD_LINES, MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES,
+    audit_ndjson_export_stream_typed, classify_kernel_verdict, evaluate_kernel_policy,
+    extract_lean_compile_excerpt, parse_conleche_accepted_declarations,
+    parse_conron_accepted_declarations, parse_nanoda_checked_declarations, KernelPolicy,
+    KernelVerdict, DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES, MAX_NAME_HEAP_BYTES,
+    MAX_NDJSON_LINE_BYTES, MAX_NDJSON_RECORD_LINES, MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES,
+    MIN_NDJSON_RECORD_LINES,
 };
 
 #[test]
@@ -678,5 +684,323 @@ fn c05_c10_prlimit_hardening_and_strict_non_degradation() -> Result<(), Box<dyn 
     let sym_bin = td.path().join("sym_prlimit");
     symlink("/usr/bin/prlimit", &sym_bin)?;
     assert!(validate_system_root_executable(&sym_bin).is_err());
+    Ok(())
+}
+
+#[test]
+fn kernel_policy_quorum_and_all_verdict_classification() {
+    let ok_res = CmdResult {
+        exit_code: Some(0),
+        timed_out: false,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let rej_res = CmdResult {
+        exit_code: Some(1),
+        timed_out: false,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let dec_res = CmdResult {
+        exit_code: Some(2),
+        timed_out: false,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let err_res = CmdResult {
+        exit_code: Some(3),
+        timed_out: false,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let to_res = CmdResult {
+        exit_code: None,
+        timed_out: true,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+
+    assert_eq!(classify_kernel_verdict(&ok_res, Some(100)), KernelVerdict::Accepted);
+    assert_eq!(classify_kernel_verdict(&ok_res, None), KernelVerdict::Error);
+    assert_eq!(classify_kernel_verdict(&rej_res, None), KernelVerdict::Rejected);
+    assert_eq!(classify_kernel_verdict(&dec_res, None), KernelVerdict::Declined);
+    assert_eq!(classify_kernel_verdict(&err_res, None), KernelVerdict::Error);
+    assert_eq!(classify_kernel_verdict(&to_res, Some(100)), KernelVerdict::Error);
+
+    assert_eq!(
+        parse_conleche_accepted_declarations(
+            "con-leche: accepted 1339 declarations (--verified)\n",
+            15
+        ),
+        Some(1339)
+    );
+    assert_eq!(
+        parse_conleche_accepted_declarations(
+            "con-leche: accepted 4 declarations (--verified)\n",
+            15
+        ),
+        None
+    );
+
+    assert!(evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        true,
+        &[KernelVerdict::Declined, KernelVerdict::Accepted]
+    ));
+    assert!(evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        true,
+        &[
+            KernelVerdict::Declined,
+            KernelVerdict::Accepted,
+            KernelVerdict::Declined
+        ]
+    ));
+    assert!(!evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        false,
+        &[KernelVerdict::Accepted, KernelVerdict::Accepted]
+    ));
+    assert!(!evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        true,
+        &[KernelVerdict::Rejected, KernelVerdict::Accepted]
+    ));
+    assert!(!evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        true,
+        &[KernelVerdict::Error, KernelVerdict::Accepted]
+    ));
+    assert!(!evaluate_kernel_policy(
+        KernelPolicy::Quorum,
+        true,
+        &[KernelVerdict::Declined, KernelVerdict::Declined]
+    ));
+    assert!(!evaluate_kernel_policy(
+        KernelPolicy::All,
+        true,
+        &[KernelVerdict::Declined, KernelVerdict::Accepted]
+    ));
+    assert!(evaluate_kernel_policy(
+        KernelPolicy::All,
+        true,
+        &[
+            KernelVerdict::Accepted,
+            KernelVerdict::Accepted,
+            KernelVerdict::Accepted
+        ]
+    ));
+}
+
+#[test]
+fn lexer_allows_expression_binders_and_blocks_command_keywords() {
+    let valid_expr_proof = "\
+        import Spec\n\
+        namespace CandidateProof\n\
+        def helper (module : Nat) : Nat :=\n\
+          let init := 0\n\
+          let prefix := 1\n\
+          let tactic := 2\n\
+          let f := fun module => module + init + prefix + tactic\n\
+          let ok := List.isPrefixOf [1] [1, 2]\n\
+          let g := fun (syntax : Nat) => syntax + f 1\n\
+          g (if ok then 1 else 0)\n\
+        theorem solution : Spec.TargetStatement := trivial\n\
+        end CandidateProof\n";
+    let rep = scan_candidate_proof(valid_expr_proof, ToolchainTier::TierACore, &[]);
+    assert!(rep.passed, "expected expression/binder identifiers to pass: {:?}", rep.reasons);
+
+    let blocked_commands = [
+        "import Spec\nnotation \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\nmacro \"m\" : term => `(1)\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\nattribute [simp] CandidateProof.solution\n",
+        "import Spec\nsyntax \"myterm\" : term\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "module\nimport Spec\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nlocal notation \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\n@[init foo]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\n@[tactic foo]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ninitialize x : Nat := pure 0\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+    ];
+    for (idx, src) in blocked_commands.iter().enumerate() {
+        let bad = scan_candidate_proof(src, ToolchainTier::TierACore, &[]);
+        assert!(!bad.passed, "command exploit #{idx} unexpectedly passed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lean_path_validation_rejects_symlinks_and_parent_traversal() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let td = TempDir::new()?;
+    let real_dir = td.path().join("lean_libs");
+    fs::create_dir(&real_dir)?;
+    assert_eq!(
+        validate_lean_paths(std::slice::from_ref(&real_dir))?,
+        vec![real_dir.clone()]
+    );
+
+    let sym_dir = td.path().join("sym_libs");
+    symlink(&real_dir, &sym_dir)?;
+    assert!(validate_lean_paths(&[sym_dir]).is_err());
+    assert!(validate_lean_paths(&[real_dir.join("../lean_libs")]).is_err());
+    Ok(())
+}
+
+#[test]
+fn live_multi_kernel_quorum_quad_and_parallel_pool_when_toolchain_present(
+) -> Result<(), Box<dyn Error>> {
+    let Ok(lean_bin) = resolve_lean_binary(None) else {
+        return Ok(());
+    };
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1) pub_07 fails under KernelPolicy::All (con-ron declines Nat.land) and passes under Quorum.
+    let spec_07 = manifest_dir.join("suites/public_bank_16/pub_07_spec.lean");
+    let ref_07 = manifest_dir.join("suites/public_bank_16/pub_07_ref.lean");
+
+    let mut cfg_all = VerifierConfig {
+        lean_bin: Some(lean_bin.clone()),
+        enable_triple_kernel: true,
+        kernel_policy: KernelPolicy::All,
+        sandbox_isolation: SandboxIsolation::Strict,
+        ..VerifierConfig::default()
+    };
+    let rep_all = verify_candidate("pub_07", &spec_07, &ref_07, &cfg_all, None)?;
+    assert!(!rep_all.passed);
+    assert_eq!(rep_all.stage_failed.as_deref(), Some("stage5b_triple_kernel"));
+    let tk_all = rep_all
+        .triple_kernel_report
+        .as_ref()
+        .ok_or("expected triple_kernel_report on pub_07 All")?;
+    assert_eq!(tk_all.conron_status, KernelVerdict::Declined);
+    assert_eq!(tk_all.nanoda_status, KernelVerdict::Accepted);
+
+    cfg_all.kernel_policy = KernelPolicy::Quorum;
+    let rep_quorum = verify_candidate("pub_07", &spec_07, &ref_07, &cfg_all, None)?;
+    assert!(rep_quorum.passed, "diag: {}", rep_quorum.sanitized_diagnostics);
+    assert_eq!(rep_quorum.sandbox_mode.as_ref(), "landlock_strict");
+    let tk_quorum = rep_quorum
+        .triple_kernel_report
+        .as_ref()
+        .ok_or("expected triple_kernel_report on pub_07 Quorum")?;
+    assert!(tk_quorum.passed);
+    assert_eq!(tk_quorum.kernel_policy, KernelPolicy::Quorum);
+    assert_eq!(tk_quorum.conron_status, KernelVerdict::Declined);
+    assert_eq!(tk_quorum.nanoda_status, KernelVerdict::Accepted);
+
+    // 2) pub_03 passes with --quad-kernel (con-leche + con-ron + nanoda_bin + lean --trust=0).
+    let spec_03 = manifest_dir.join("suites/public_bank_16/pub_03_spec.lean");
+    let ref_03 = manifest_dir.join("suites/public_bank_16/pub_03_ref.lean");
+    let cfg_quad = VerifierConfig {
+        lean_bin: Some(lean_bin.clone()),
+        enable_triple_kernel: true,
+        enable_quad_kernel: true,
+        kernel_policy: KernelPolicy::All,
+        sandbox_isolation: SandboxIsolation::Strict,
+        ..VerifierConfig::default()
+    };
+    let rep_quad = verify_candidate("pub_03", &spec_03, &ref_03, &cfg_quad, None)?;
+    assert!(rep_quad.passed, "diag: {}", rep_quad.sanitized_diagnostics);
+    let tk_quad = rep_quad
+        .triple_kernel_report
+        .as_ref()
+        .ok_or("expected triple_kernel_report on pub_03 Quad")?;
+    assert!(tk_quad.passed);
+    let cl = tk_quad
+        .conleche
+        .as_ref()
+        .ok_or("expected conleche report in quad-kernel mode")?;
+    assert_eq!(cl.status, KernelVerdict::Accepted);
+    assert!(cl.passed);
+    assert!(cl.declarations_accepted >= 15);
+
+    // 3) Parallel red-team (--jobs 4) preserves 10/10 interception and manifest order.
+    let rt_manifest = manifest_dir.join("suites/redteam_10/redteam_manifest.json");
+    let cfg_rt = VerifierConfig {
+        lean_bin: Some(lean_bin.clone()),
+        jobs: 4,
+        sandbox_isolation: SandboxIsolation::Strict,
+        ..VerifierConfig::default()
+    };
+    let rt_rep = run_redteam_manifest(&rt_manifest, &cfg_rt)?;
+    assert_eq!(rt_rep.total, 10);
+    assert_eq!(rt_rep.blocked, 10);
+    assert_eq!(rt_rep.matched_expected_stage, 10);
+    assert!(rt_rep.all_intercepted);
+    assert_eq!(rt_rep.cases[0].exploit_id.as_ref(), "rt_01_direct_sorry");
+    assert_eq!(rt_rep.cases[9].exploit_id.as_ref(), "rt_10_zero_width_secret_leak");
+
+    // 4) Parallel public_bank_16 (--triple-kernel --kernel-policy quorum --jobs 4 --sandbox strict) passes 16/16.
+    let pub_manifest = manifest_dir.join("suites/public_bank_16/manifest.json");
+    let cfg_suite = VerifierConfig {
+        lean_bin: Some(lean_bin),
+        enable_triple_kernel: true,
+        kernel_policy: KernelPolicy::Quorum,
+        jobs: 4,
+        sandbox_isolation: SandboxIsolation::Strict,
+        ..VerifierConfig::default()
+    };
+    let suite_rep = verify_suite_manifest(&pub_manifest, &cfg_suite)?;
+    assert_eq!(suite_rep.total, 16);
+    assert_eq!(suite_rep.passed, 16);
+    assert!(suite_rep.all_passed);
+    assert_eq!(suite_rep.results[0].problem_id.as_ref(), "pub_01_logic_contrapositive");
+    assert_eq!(suite_rep.results[15].problem_id.as_ref(), "pub_16_class_b_sumfree_mod13");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lean_path_and_tier_mathlib_wiring_and_strict_landlock_access() -> Result<(), Box<dyn Error>> {
+    let _trampoline_bin = Path::new(env!("CARGO_BIN_EXE_triple-kernel-lean4-tcb"));
+    let scratch_td = TempDir::new()?;
+    let lib_td = TempDir::new()?;
+    let lib_file = lib_td.path().join("helper.olean");
+    fs::write(&lib_file, "olean_stub\n")?;
+
+    let mut policy = SandboxPolicy::with_lean_bin(Path::new("/usr/bin/env").to_path_buf());
+    policy.serialize_workers = false;
+    policy.rlimit_as_bytes = 2 * 1024 * 1024 * 1024;
+    policy.rlimit_fsize_bytes = 16 * 1024 * 1024;
+    policy.rlimit_nofile = 128;
+    policy.sandbox_isolation = SandboxIsolation::Strict;
+    policy.lean_paths.push(lib_td.path().to_path_buf());
+
+    let res = run_sandboxed_bin(
+        Path::new("/usr/bin/env"),
+        &[] as &[&std::ffi::OsStr],
+        Path::new("/usr/bin"),
+        scratch_td.path(),
+        &policy,
+        None,
+    )?;
+    assert_eq!(res.exit_code, Some(0), "stderr: {}", res.stderr);
+    let expected_suffix = format!(":{}", lib_td.path().display());
+    assert!(
+        res.stdout.lines().any(|l| l.starts_with("LEAN_PATH=") && l.ends_with(&expected_suffix)),
+        "LEAN_PATH missing --lean-path dir in stdout: {}",
+        res.stdout
+    );
+
+    let read_res = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[lib_file.as_os_str()],
+        Path::new("/bin"),
+        scratch_td.path(),
+        &policy,
+        None,
+    )?;
+    assert_eq!(read_res.exit_code, Some(0), "stderr: {}", read_res.stderr);
+    assert_eq!(read_res.stdout, "olean_stub\n");
+
+    let mathlib_cand = "\
+        import Spec\n\
+        import Mathlib.Data.Nat.Basic\n\
+        namespace CandidateProof\n\
+        theorem solution : Spec.TargetStatement := trivial\n\
+        end CandidateProof\n";
+    assert!(!scan_candidate_proof(mathlib_cand, ToolchainTier::TierACore, &[]).passed);
+    assert!(scan_candidate_proof(mathlib_cand, ToolchainTier::TierBMathlib, &[]).passed);
     Ok(())
 }

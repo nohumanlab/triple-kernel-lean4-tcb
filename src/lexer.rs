@@ -13,7 +13,7 @@ pub enum ToolchainTier {
     TierBMathlib,
 }
 
-const FORBIDDEN_IDENT_SEGMENTS: &[&str] = &[
+const ALWAYS_FORBIDDEN_IDENT_SEGMENTS: &[&str] = &[
     "sorry",
     "admit",
     "sorryAx",
@@ -26,29 +26,18 @@ const FORBIDDEN_IDENT_SEGMENTS: &[&str] = &[
     "extern",
     "implemented_by",
     "csimp",
-    "attribute",
-    "init",
     "builtin_init",
     "macro_inline",
     "elab",
     "elab_rules",
     "command_elab",
     "term_elab",
-    "tactic",
     "delab",
     "app_delab",
     "unexpander",
     "app_unexpander",
-    "macro",
     "macro_rules",
-    "syntax",
     "declare_syntax_cat",
-    "notation",
-    "infix",
-    "infixl",
-    "infixr",
-    "prefix",
-    "postfix",
     "initialize",
     "builtin_initialize",
     "run_cmd",
@@ -60,12 +49,91 @@ const FORBIDDEN_IDENT_SEGMENTS: &[&str] = &[
     "dbgSleep",
     "dbgStackTrace",
     "set_option",
-    "module",
     "Lean",
     "Lake",
     "IO",
     "System",
 ];
+
+const COMMAND_ONLY_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "attribute",
+    "macro",
+    "syntax",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "module",
+];
+
+fn is_expression_or_binder_context(
+    tokens: &[LexToken<'_>],
+    idx: usize,
+    paren_depth: usize,
+) -> bool {
+    if paren_depth > 0 {
+        return true;
+    }
+    let Some(prev) = idx.checked_sub(1).and_then(|p| tokens.get(p)) else {
+        return false;
+    };
+    match prev {
+        LexToken::Ident { raw, .. } => matches!(
+            raw.as_ref(),
+            "let"
+                | "have"
+                | "fun"
+                | "λ"
+                | "∀"
+                | "∃"
+                | "match"
+                | "with"
+                | "if"
+                | "then"
+                | "else"
+                | "return"
+                | "do"
+                | "intro"
+                | "intros"
+                | "exists"
+                | "exact"
+                | "apply"
+                | "refine"
+                | "cases"
+                | "induction"
+                | "rcases"
+                | "obtain"
+                | "suffices"
+                | "show"
+        ),
+        LexToken::Symbol(c) => matches!(
+            c,
+            ':' | ','
+                | '='
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '<'
+                | '>'
+                | '≤'
+                | '≥'
+                | '≠'
+                | '∧'
+                | '∨'
+                | '¬'
+                | '→'
+                | '↔'
+                | '|'
+                | '@'
+                | '↦'
+        ),
+        LexToken::Number(_) | LexToken::HashCmd(_) | LexToken::AttrBlock(_) => false,
+    }
+}
 
 const ALLOWED_ATTRIBUTES: &[&str] = &[
     "simp",
@@ -169,6 +237,7 @@ pub fn scan_candidate_proof(
     let mut saw_end_candidate = false;
     let mut saw_solution_decl = false;
     let mut tactic_count: u32 = 0;
+    let mut paren_depth: usize = 0;
 
     let mut idx = 0;
     while idx < tokens.len() {
@@ -200,12 +269,26 @@ pub fn scan_candidate_proof(
                 }
                 for seg in raw.split('.') {
                     let clean_seg = seg.trim_end_matches('!');
-                    if FORBIDDEN_IDENT_SEGMENTS.contains(&seg)
-                        || FORBIDDEN_IDENT_SEGMENTS.contains(&clean_seg)
+                    if ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&seg)
+                        || ALWAYS_FORBIDDEN_IDENT_SEGMENTS.contains(&clean_seg)
                         || (matches!(clean_seg, "panic" | "unreachable") && seg.ends_with('!'))
                     {
                         reasons.push(
                             format!("STATIC_FORBIDDEN_TOKEN: '{raw}' (matched '{seg}')").into(),
+                        );
+                    }
+                }
+                if !raw.contains('.') {
+                    let clean_raw = raw.trim_end_matches('!');
+                    if (COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&raw.as_ref())
+                        || COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_raw))
+                        && !is_expression_or_binder_context(&tokens, idx, paren_depth)
+                    {
+                        reasons.push(
+                            format!(
+                                "STATIC_FORBIDDEN_COMMAND: '{raw}' forbidden in command/ambiguous position"
+                            )
+                            .into(),
                         );
                     }
                 }
@@ -273,7 +356,15 @@ pub fn scan_candidate_proof(
                 }
                 idx += 1;
             }
-            LexToken::Number(_) | LexToken::Symbol(_) => idx += 1,
+            LexToken::Symbol(c) => {
+                if matches!(c, '(' | '{' | '[' | '⟨') {
+                    paren_depth = paren_depth.saturating_add(1);
+                } else if matches!(c, ')' | '}' | ']' | '⟩') {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                idx += 1;
+            }
+            LexToken::Number(_) => idx += 1,
         }
     }
 

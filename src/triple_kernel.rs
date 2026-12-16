@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::VerifierError;
 use crate::harness::{AxiomProfile, EXPECTED_TARGET_TYPE_CONST};
 use crate::sandbox::{
-    base_lean_flags, run_sandboxed_bin, sanitize_diagnostics, SandboxPolicy, ScratchDirGuard,
+    base_lean_flags, run_sandboxed_bin, sanitize_diagnostics, CmdResult, SandboxPolicy,
+    ScratchDirGuard,
 };
 use crate::sha256::{sha256_file_safe, MAX_TOOLCHAIN_BIN_BYTES};
 #[cfg(unix)]
@@ -22,12 +23,31 @@ mod ndjson;
 pub use ndjson::{
     audit_ndjson_export_stream, audit_ndjson_export_stream_bounded,
     audit_ndjson_export_stream_typed, extract_lean_compile_excerpt,
-    parse_conron_accepted_declarations, parse_nanoda_checked_declarations,
-    DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES, MAX_COMPILE_EXCERPT_BYTES,
-    MAX_NAME_CHAIN_DEPTH, MAX_NAME_HEAP_BYTES, MAX_NDJSON_LINE_BYTES, MAX_NDJSON_RECORD_LINES,
-    MAX_TRACKED_CONST_EXPRS, MAX_TRACKED_NAMES, MIN_ACCEPTED_DECLS, MIN_EXPORT_BYTES,
-    MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES, NdjsonAuditOutcome,
+    parse_conleche_accepted_declarations, parse_conron_accepted_declarations,
+    parse_nanoda_checked_declarations, DEFAULT_MAX_NAME_HEAP_BYTES, MAX_COMPILE_DIAG_BYTES,
+    MAX_COMPILE_EXCERPT_BYTES, MAX_NAME_CHAIN_DEPTH, MAX_NAME_HEAP_BYTES, MAX_NDJSON_LINE_BYTES,
+    MAX_NDJSON_RECORD_LINES, MAX_TRACKED_CONST_EXPRS, MAX_TRACKED_NAMES, MIN_ACCEPTED_DECLS,
+    MIN_EXPORT_BYTES, MIN_NAME_HEAP_BYTES, MIN_NDJSON_LINE_BYTES, MIN_NDJSON_RECORD_LINES,
+    NdjsonAuditOutcome,
 };
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelPolicy {
+    #[default]
+    All,
+    Quorum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelVerdict {
+    Accepted,
+    Declined,
+    Rejected,
+    Error,
+    Skipped,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConronReport {
@@ -43,17 +63,100 @@ pub struct ConronReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TripleKernelReport {
+pub struct ConlecheReport {
+    pub status: KernelVerdict,
     pub passed: bool,
-    pub conron: ConronReport,
-    pub nanoda_passed: bool,
-    pub nanoda_declarations: u64,
-    pub nanoda_bin_sha256: Box<str>,
+    pub declarations_accepted: u64,
+    pub conleche_bin_sha256: Box<str>,
     pub wall_ms: u64,
     pub reason: Option<Box<str>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TripleKernelReport {
+    pub passed: bool,
+    pub kernel_policy: KernelPolicy,
+    pub conron: ConronReport,
+    pub conron_status: KernelVerdict,
+    pub nanoda_passed: bool,
+    pub nanoda_status: KernelVerdict,
+    pub nanoda_declarations: u64,
+    pub nanoda_bin_sha256: Box<str>,
+    pub conleche: Option<ConlecheReport>,
+    pub wall_ms: u64,
+    pub reason: Option<Box<str>>,
+}
+
+/// Classifies an external kernel subprocess outcome into a structured `KernelVerdict`.
+#[must_use]
+pub fn classify_kernel_verdict(res: &CmdResult, decls: Option<u64>) -> KernelVerdict {
+    if res.timed_out {
+        return KernelVerdict::Error;
+    }
+    match res.exit_code {
+        Some(0) => {
+            if decls.is_some() {
+                KernelVerdict::Accepted
+            } else {
+                KernelVerdict::Error
+            }
+        }
+        Some(1) => KernelVerdict::Rejected,
+        Some(2) => KernelVerdict::Declined,
+        _ => KernelVerdict::Error,
+    }
+}
+
+/// Evaluates `KernelPolicy::All` or `KernelPolicy::Quorum` across enabled external kernels.
+#[must_use]
+pub fn evaluate_kernel_policy(
+    policy: KernelPolicy,
+    lean_zero_trust_passed: bool,
+    enabled_verdicts: &[KernelVerdict],
+) -> bool {
+    if !lean_zero_trust_passed || enabled_verdicts.is_empty() {
+        return false;
+    }
+    match policy {
+        KernelPolicy::All => enabled_verdicts
+            .iter()
+            .all(|&v| v == KernelVerdict::Accepted),
+        KernelPolicy::Quorum => {
+            let any_hard_fail = enabled_verdicts
+                .iter()
+                .any(|&v| matches!(v, KernelVerdict::Rejected | KernelVerdict::Error));
+            let any_accepted = enabled_verdicts.contains(&KernelVerdict::Accepted);
+            !any_hard_fail && any_accepted
+        }
+    }
+}
+
+fn format_kernel_outcome_reason(
+    label: &str,
+    verdict: KernelVerdict,
+    res: &CmdResult,
+    out: &str,
+    scratch_dir: &Path,
+    extra_markers: &[Box<str>],
+) -> Option<Box<str>> {
+    let tag = match verdict {
+        KernelVerdict::Accepted | KernelVerdict::Skipped => return None,
+        KernelVerdict::Declined => "DECLINED",
+        KernelVerdict::Rejected => "REJECTED",
+        KernelVerdict::Error => "ERROR",
+    };
+    let diag = sanitize_diagnostics(out, scratch_dir, extra_markers);
+    Some(
+        format!(
+            "{label}_{tag}(code={:?}, timeout={}): {diag}",
+            res.exit_code, res.timed_out
+        )
+        .into_boxed_str(),
+    )
+}
+
 fn fail_triple(
+    kernel_policy: KernelPolicy,
     conron_sha: Box<str>,
     nanoda_sha: Box<str>,
     t0: Instant,
@@ -73,10 +176,14 @@ fn fail_triple(
     };
     TripleKernelReport {
         passed: false,
+        kernel_policy,
         conron,
+        conron_status: KernelVerdict::Error,
         nanoda_passed: false,
+        nanoda_status: KernelVerdict::Skipped,
         nanoda_declarations: 0,
         nanoda_bin_sha256: nanoda_sha,
+        conleche: None,
         wall_ms,
         reason: Some(reason.into()),
     }
@@ -97,9 +204,10 @@ fn create_private_file(path: &Path) -> Result<File, VerifierError> {
 
 struct ToolchainBins<'a> {
     bin_dir: &'a Path,
-    leanexport_bin: std::path::PathBuf,
-    conron_bin: std::path::PathBuf,
-    nanoda_bin: std::path::PathBuf,
+    leanexport_bin: PathBuf,
+    conron_bin: PathBuf,
+    nanoda_bin: PathBuf,
+    conleche_bin: Option<PathBuf>,
 }
 
 fn resolve_toolchain_bins(policy: &SandboxPolicy) -> Result<ToolchainBins<'_>, VerifierError> {
@@ -108,9 +216,26 @@ fn resolve_toolchain_bins(policy: &SandboxPolicy) -> Result<ToolchainBins<'_>, V
     })?;
     Ok(ToolchainBins {
         bin_dir,
-        leanexport_bin: bin_dir.join("leanexport"),
-        conron_bin: bin_dir.join("con-ron"),
-        nanoda_bin: bin_dir.join("nanoda_bin"),
+        leanexport_bin: policy
+            .leanexport_bin
+            .clone()
+            .unwrap_or_else(|| bin_dir.join("leanexport")),
+        conron_bin: policy
+            .conron_bin
+            .clone()
+            .unwrap_or_else(|| bin_dir.join("con-ron")),
+        nanoda_bin: policy
+            .nanoda_bin
+            .clone()
+            .unwrap_or_else(|| bin_dir.join("nanoda_bin")),
+        conleche_bin: policy
+            .enable_quad_kernel
+            .then(|| {
+                policy
+                    .conleche_bin
+                    .clone()
+                    .unwrap_or_else(|| bin_dir.join("con-leche"))
+            }),
     })
 }
 
@@ -119,11 +244,12 @@ struct TripleKernelTarget<'a> {
     export_target: &'a str,
     expected_type_const: &'a str,
     axiom_profile: AxiomProfile,
+    lean_zero_trust_passed: bool,
 }
 
-/// Runs `leanexport` + strict typed NDJSON audit + `con-ron` + `nanoda_bin` directly on
-/// pre-compiled `.olean` artifacts in `scratch_dir`, with pre/post SHA-256 parity across
-/// `lean`, `leanexport`, `con-ron`, and `nanoda_bin`.
+/// Runs `leanexport` + strict typed NDJSON audit + `con-ron` + `nanoda_bin` (plus optional
+/// `con-leche` when `policy.enable_quad_kernel` is set) directly on pre-compiled `.olean`
+/// artifacts in `scratch_dir`, with pre/post SHA-256 parity across all executed binaries.
 pub fn run_triple_kernel_on_scratch(
     scratch_dir: &Path,
     module_name: &str,
@@ -133,12 +259,37 @@ pub fn run_triple_kernel_on_scratch(
     policy: &SandboxPolicy,
     extra_forbidden_markers: &[Box<str>],
 ) -> Result<TripleKernelReport, VerifierError> {
+    run_triple_kernel_on_scratch_with_zero_trust(
+        scratch_dir,
+        module_name,
+        export_target,
+        expected_type_const,
+        axiom_profile,
+        true,
+        policy,
+        extra_forbidden_markers,
+    )
+}
+
+/// Variant of `run_triple_kernel_on_scratch` receiving the explicit Stage 5 `lean --trust=0` pass flag.
+#[allow(clippy::too_many_arguments)]
+pub fn run_triple_kernel_on_scratch_with_zero_trust(
+    scratch_dir: &Path,
+    module_name: &str,
+    export_target: &str,
+    expected_type_const: &str,
+    axiom_profile: AxiomProfile,
+    lean_zero_trust_passed: bool,
+    policy: &SandboxPolicy,
+    extra_forbidden_markers: &[Box<str>],
+) -> Result<TripleKernelReport, VerifierError> {
     let bins = resolve_toolchain_bins(policy)?;
     let target = TripleKernelTarget {
         module_name,
         export_target,
         expected_type_const,
         axiom_profile,
+        lean_zero_trust_passed,
     };
     run_triple_kernel_with_bins(&bins, scratch_dir, &target, policy, extra_forbidden_markers)
 }
@@ -156,6 +307,11 @@ fn run_triple_kernel_with_bins(
     let export_bin_sha_pre = sha256_file_safe(&bins.leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
     let conron_sha_pre = sha256_file_safe(&bins.conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
     let nanoda_sha_pre = sha256_file_safe(&bins.nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let conleche_sha_pre = bins
+        .conleche_bin
+        .as_deref()
+        .map(|p| sha256_file_safe(p, MAX_TOOLCHAIN_BIN_BYTES))
+        .transpose()?;
 
     let export_p = scratch_dir.join("export.ndjson");
     let out_file = create_private_file(&export_p)?;
@@ -175,12 +331,19 @@ fn run_triple_kernel_with_bins(
             extra_forbidden_markers,
         );
         let msg = format!("LEANEXPORT_FAILED: {diag}");
-        return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+        return Ok(fail_triple(
+            policy.kernel_policy,
+            conron_sha_pre,
+            nanoda_sha_pre,
+            t0,
+            &msg,
+        ));
     }
 
     let export_bytes = fs::metadata(&export_p).map_or(0, |m| m.len());
     if export_bytes < MIN_EXPORT_BYTES {
         return Ok(fail_triple(
+            policy.kernel_policy,
             conron_sha_pre,
             nanoda_sha_pre,
             t0,
@@ -198,11 +361,18 @@ fn run_triple_kernel_with_bins(
         Ok(res) => res,
         Err(e) => {
             let msg = format!("{e}");
-            return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+            return Ok(fail_triple(
+                policy.kernel_policy,
+                conron_sha_pre,
+                nanoda_sha_pre,
+                t0,
+                &msg,
+            ));
         }
     };
     if !target_present {
         return Ok(fail_triple(
+            policy.kernel_policy,
             conron_sha_pre,
             nanoda_sha_pre,
             t0,
@@ -221,11 +391,16 @@ fn run_triple_kernel_with_bins(
     )?;
     let cr_out = format!("{}\n{}", cr_res.stdout, cr_res.stderr);
     let cr_decls = parse_conron_accepted_declarations(&cr_out, MIN_ACCEPTED_DECLS);
-    let cr_passed = cr_res.exit_code == Some(0) && !cr_res.timed_out && cr_decls.is_some();
-    let cr_reason = (!cr_passed).then(|| {
-        let diag = sanitize_diagnostics(&cr_out, scratch_dir, extra_forbidden_markers);
-        format!("CONRON_REJECTED(code={:?}): {diag}", cr_res.exit_code).into_boxed_str()
-    });
+    let cr_status = classify_kernel_verdict(&cr_res, cr_decls);
+    let cr_passed = cr_status == KernelVerdict::Accepted;
+    let cr_reason = format_kernel_outcome_reason(
+        "CONRON",
+        cr_status,
+        &cr_res,
+        &cr_out,
+        scratch_dir,
+        extra_forbidden_markers,
+    );
 
     let nanoda_cfg_p = scratch_dir.join("nanoda_cfg.json");
     let cfg_json = serde_json::json!({
@@ -258,11 +433,53 @@ fn run_triple_kernel_with_bins(
     )?;
     let n_out = format!("{}\n{}", n_res.stdout, n_res.stderr);
     let n_decls = parse_nanoda_checked_declarations(&n_out, MIN_ACCEPTED_DECLS);
-    let n_passed = n_res.exit_code == Some(0) && !n_res.timed_out && n_decls.is_some();
-    let n_reason = (!n_passed).then(|| {
-        let diag = sanitize_diagnostics(&n_out, scratch_dir, extra_forbidden_markers);
-        format!("NANODA_REJECTED(code={:?}): {diag}", n_res.exit_code).into_boxed_str()
-    });
+    let n_status = classify_kernel_verdict(&n_res, n_decls);
+    let n_passed = n_status == KernelVerdict::Accepted;
+    let n_reason = format_kernel_outcome_reason(
+        "NANODA",
+        n_status,
+        &n_res,
+        &n_out,
+        scratch_dir,
+        extra_forbidden_markers,
+    );
+
+    let mut conleche_report: Option<ConlecheReport> = None;
+    let mut conleche_sha_post_opt: Option<Box<str>> = None;
+    if let Some(conleche_bin) = bins.conleche_bin.as_deref() {
+        let cl_t0 = Instant::now();
+        let cl_args = ["--verified", "--jobs=1", "export.ndjson"];
+        let cl_res = run_sandboxed_bin(
+            conleche_bin,
+            &cl_args,
+            bins.bin_dir,
+            scratch_dir,
+            policy,
+            None,
+        )?;
+        let cl_out = format!("{}\n{}", cl_res.stdout, cl_res.stderr);
+        let cl_decls = parse_conleche_accepted_declarations(&cl_out, MIN_ACCEPTED_DECLS);
+        let cl_status = classify_kernel_verdict(&cl_res, cl_decls);
+        let cl_passed = cl_status == KernelVerdict::Accepted;
+        let cl_reason = format_kernel_outcome_reason(
+            "CONLECHE",
+            cl_status,
+            &cl_res,
+            &cl_out,
+            scratch_dir,
+            extra_forbidden_markers,
+        );
+        let cl_sha_post = sha256_file_safe(conleche_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+        conleche_sha_post_opt = Some(cl_sha_post.clone());
+        conleche_report = Some(ConlecheReport {
+            status: cl_status,
+            passed: cl_passed,
+            declarations_accepted: cl_decls.unwrap_or(0),
+            conleche_bin_sha256: cl_sha_post,
+            wall_ms: cl_t0.elapsed().as_millis() as u64,
+            reason: cl_reason,
+        });
+    }
 
     let lean_sha_post = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
     let export_bin_sha_post = sha256_file_safe(&bins.leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
@@ -272,6 +489,7 @@ fn run_triple_kernel_with_bins(
         || export_bin_sha_pre != export_bin_sha_post
         || conron_sha_pre != conron_sha_post
         || nanoda_sha_pre != nanoda_sha_post
+        || conleche_sha_pre != conleche_sha_post_opt
     {
         return Err(VerifierError::ImmutableViolation(
             "TOOLCHAIN_BINARY_DRIFT: checker binary mutated during triple-kernel audit".into(),
@@ -279,16 +497,43 @@ fn run_triple_kernel_with_bins(
     }
 
     let wall_ms = t0.elapsed().as_millis() as u64;
-    let passed = cr_passed && n_passed;
-    let combined_reason = match (cr_reason.as_deref(), n_reason.as_deref()) {
-        (Some(c), Some(n)) => Some(format!("con-ron: {c} | nanoda: {n}").into_boxed_str()),
-        (Some(c), None) => Some(format!("con-ron: {c}").into_boxed_str()),
-        (None, Some(n)) => Some(format!("nanoda: {n}").into_boxed_str()),
-        (None, None) => None,
+    let mut verdicts = Vec::with_capacity(3);
+    verdicts.push(cr_status);
+    verdicts.push(n_status);
+    if let Some(ref cl) = conleche_report {
+        verdicts.push(cl.status);
+    }
+    let passed = evaluate_kernel_policy(
+        policy.kernel_policy,
+        target.lean_zero_trust_passed,
+        &verdicts,
+    );
+
+    let combined_reason = if passed {
+        None
+    } else if !target.lean_zero_trust_passed {
+        Some("LEAN_ZERO_TRUST_REQUIRED: lean --trust=0 prerequisite did not pass".into())
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(c) = cr_reason.as_deref() {
+            parts.push(format!("con-ron: {c}"));
+        }
+        if let Some(n) = n_reason.as_deref() {
+            parts.push(format!("nanoda: {n}"));
+        }
+        if let Some(cl_r) = conleche_report.as_ref().and_then(|c| c.reason.as_deref()) {
+            parts.push(format!("con-leche: {cl_r}"));
+        }
+        if parts.is_empty() {
+            Some("KERNEL_POLICY_UNMET: multi-kernel policy rejected verdict".into())
+        } else {
+            Some(parts.join(" | ").into_boxed_str())
+        }
     };
 
     Ok(TripleKernelReport {
         passed,
+        kernel_policy: policy.kernel_policy,
         conron: ConronReport {
             passed: cr_passed,
             declarations_accepted: cr_decls.unwrap_or(0),
@@ -300,9 +545,12 @@ fn run_triple_kernel_with_bins(
             wall_ms,
             reason: cr_reason,
         },
+        conron_status: cr_status,
         nanoda_passed: n_passed,
+        nanoda_status: n_status,
         nanoda_declarations: n_decls.unwrap_or(0),
         nanoda_bin_sha256: nanoda_sha_post,
+        conleche: conleche_report,
         wall_ms,
         reason: combined_reason,
     })
@@ -379,7 +627,13 @@ pub fn run_triple_kernel_audit(
                 extra_forbidden_markers,
             );
             let msg = format!("TRIPLE_COMPILE_FAIL({src_name}): {highlight}");
-            return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+            return Ok(fail_triple(
+                audit_policy.kernel_policy,
+                conron_sha_pre,
+                nanoda_sha_pre,
+                t0,
+                &msg,
+            ));
         }
     }
 
@@ -388,6 +642,7 @@ pub fn run_triple_kernel_audit(
         export_target,
         expected_type_const: EXPECTED_TARGET_TYPE_CONST,
         axiom_profile,
+        lean_zero_trust_passed: true,
     };
     run_triple_kernel_with_bins(&bins, &scratch.path, &target, &audit_policy, extra_forbidden_markers)
 }

@@ -12,8 +12,8 @@ use triple_kernel_lean4_tcb::runner::VerifierConfig;
 use triple_kernel_lean4_tcb::sandbox::resolve_lean_binary;
 use triple_kernel_lean4_tcb::sha256::sha256_hex;
 use triple_kernel_lean4_tcb::wip_triage::{
-    classify_wip_path, compute_plan_sha256, triage_wip, BrickTriagePlan, TriageBucket,
-    TriageWipRequest, TRIAGE_SCHEMA_ID,
+    classify_wip_path, classify_wip_path_with_prefixes, compute_plan_sha256, triage_wip,
+    BrickTriagePlan, TriageBucket, TriageWipRequest, TRIAGE_SCHEMA_ID,
 };
 
 const VALID_SPEC: &str = "\
@@ -186,6 +186,11 @@ fn compile_brick_forbids_structural_with_triple_kernel_and_rejects_sorry(
     assert!(compile_brick(&req).is_err());
     assert!(!out_p.exists());
 
+    let mut req_quad = make_brick_req("forbidden_quad", &spec_p, &cand_p, &kern_p, None, &out_p);
+    req_quad.verifier_cfg.enable_quad_kernel = true;
+    assert!(compile_brick(&req_quad).is_err());
+    assert!(!out_p.exists());
+
     let sorry_cand = td.path().join("Sorry.lean");
     fs::write(
         &sorry_cand,
@@ -341,10 +346,12 @@ fn triage_wip_classifies_five_buckets_deterministically() -> Result<(), Box<dyn 
         (".session/evidence/run1/metrics.txt", TriageBucket::SealEvidence0444),
         ("serving/h200_receipt.dat", TriageBucket::SealEvidence0444),
         ("serving/metrics.csv", TriageBucket::SealEvidence0444),
-        ("python/sglang/srt/layers/moe.py", TriageBucket::ReviewCorePatch),
         ("scripts/ci/check.sh", TriageBucket::ReviewCorePatch),
+        ("scripts/ci/matrix.yaml", TriageBucket::ReviewCorePatch),
         (".github/workflows/ci.yml", TriageBucket::ReviewCorePatch),
-        ("python/sglang/__pycache__/moe.cpython-312.pyc", TriageBucket::PurgeTransientNoise),
+        (".github/CODEOWNERS", TriageBucket::ReviewCorePatch),
+        ("core/engine/pipeline.cfg", TriageBucket::UnclassifiedHold),
+        ("src/__pycache__/mod.cpython-312.pyc", TriageBucket::PurgeTransientNoise),
         ("serving/v3_bench_driver.log", TriageBucket::PurgeTransientNoise),
         ("serving/sentinel_state.json.bak-20261115", TriageBucket::PurgeTransientNoise),
         ("notes.md~", TriageBucket::PurgeTransientNoise),
@@ -354,6 +361,11 @@ fn triage_wip_classifies_five_buckets_deterministically() -> Result<(), Box<dyn 
     for (path, expected) in cases {
         assert_eq!(classify_wip_path(path), expected, "path={path}");
     }
+    let custom_prefixes = vec![Box::<str>::from("core/engine")];
+    assert_eq!(
+        classify_wip_path_with_prefixes("core/engine/pipeline.cfg", &custom_prefixes),
+        TriageBucket::ReviewCorePatch
+    );
 
     let td = TempDir::new()?;
     let porcelain_a = td.path().join("porcelain_a.txt");
@@ -362,8 +374,9 @@ fn triage_wip_classifies_five_buckets_deterministically() -> Result<(), Box<dyn 
         " M kernels/fused_moe.cu",
         "?? .session/evidence/run1/report.json",
         "?? \"bench/h200 run.csv\"",
-        " M python/sglang/srt/model.py",
+        " M scripts/ci/gate.yaml",
         "?? Cargo.toml",
+        "?? core/engine/pipeline.cfg",
         "?? serving/run.log",
         "?? serving/old.py.bak-20261118",
         "R  legacy/old.txt -> src/new_gate.rs",
@@ -381,21 +394,23 @@ fn triage_wip_classifies_five_buckets_deterministically() -> Result<(), Box<dyn 
         repo_label: Some("demo-repo".into()),
         out_path: out_a.clone(),
         extra_forbidden_markers: Vec::new(),
+        extra_core_prefixes: vec!["core/engine".into()],
     })?;
     let plan_b = triage_wip(&TriageWipRequest {
         porcelain_path: porcelain_b,
         repo_label: Some("demo-repo".into()),
         out_path: out_b,
         extra_forbidden_markers: Vec::new(),
+        extra_core_prefixes: vec!["core/engine".into()],
     })?;
 
     assert_eq!(plan_a.schema.as_ref(), TRIAGE_SCHEMA_ID);
     assert!(!plan_a.auto_deploy);
-    assert_eq!(plan_a.total_dirty, 9);
+    assert_eq!(plan_a.total_dirty, 10);
     assert!(plan_a.expand_blocked);
     assert_eq!(plan_a.bucket_counts.promote_brick_candidate, 2);
     assert_eq!(plan_a.bucket_counts.seal_evidence_0444, 2);
-    assert_eq!(plan_a.bucket_counts.review_core_patch, 2);
+    assert_eq!(plan_a.bucket_counts.review_core_patch, 3);
     assert_eq!(plan_a.bucket_counts.purge_transient_noise, 2);
     assert_eq!(plan_a.bucket_counts.unclassified_hold, 1);
     assert_eq!(plan_a.plan_sha256, compute_plan_sha256(&plan_a)?);
@@ -418,6 +433,7 @@ fn triage_wip_clean_file_and_fail_closed_rejects() -> Result<(), Box<dyn Error>>
         repo_label: None,
         out_path: out_clean,
         extra_forbidden_markers: Vec::new(),
+        extra_core_prefixes: Vec::new(),
     })?;
     assert_eq!(plan.total_dirty, 0);
     assert!(!plan.expand_blocked);
@@ -430,6 +446,7 @@ fn triage_wip_clean_file_and_fail_closed_rejects() -> Result<(), Box<dyn Error>>
         repo_label: None,
         out_path: td.path().join("bad_out.json"),
         extra_forbidden_markers: Vec::new(),
+        extra_core_prefixes: Vec::new(),
     })
     .is_err());
 
@@ -440,6 +457,7 @@ fn triage_wip_clean_file_and_fail_closed_rejects() -> Result<(), Box<dyn Error>>
         repo_label: None,
         out_path: td.path().join("dlp_out.json"),
         extra_forbidden_markers: Vec::new(),
+        extra_core_prefixes: Vec::new(),
     })
     .is_err());
     Ok(())
@@ -496,19 +514,29 @@ fn cli_compile_brick_and_triage_wip_smoke() -> Result<(), Box<dyn Error>> {
 
     let porcelain_p = td.path().join("status.txt");
     let triage_out = td.path().join("cli_triage.v1.json");
-    fs::write(&porcelain_p, " M src/demo.rs\n?? logs/run.log\n")?;
+    fs::write(
+        &porcelain_p,
+        " M src/demo.rs\n?? logs/run.log\n M core/engine/cfg.txt\n",
+    )?;
     let triage_cmd = Command::new(bin)
         .args(["triage-wip", "--porcelain"])
         .arg(&porcelain_p)
-        .args(["--repo-label", "cli-test", "--out"])
+        .args([
+            "--repo-label",
+            "cli-test",
+            "--core-prefix",
+            "core/engine",
+            "--out",
+        ])
         .arg(&triage_out)
         .arg("--json")
         .output()?;
     assert!(triage_cmd.status.success());
     let plan: BrickTriagePlan = serde_json::from_slice(&triage_cmd.stdout)?;
-    assert_eq!(plan.total_dirty, 2);
+    assert_eq!(plan.total_dirty, 3);
     assert!(plan.expand_blocked);
     assert_eq!(plan.bucket_counts.promote_brick_candidate, 1);
     assert_eq!(plan.bucket_counts.purge_transient_noise, 1);
+    assert_eq!(plan.bucket_counts.review_core_patch, 1);
     Ok(())
 }

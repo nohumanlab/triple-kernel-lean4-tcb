@@ -193,9 +193,11 @@ fn validate_silicon_receipt(
 
 /// Compiles, verifies, and atomically seals a `cswrld.synapse_brick.v1` JSON capsule.
 pub fn compile_brick(req: &CompileBrickRequest) -> Result<SynapseBrickCapsule, VerifierError> {
-    if req.structural_only && req.verifier_cfg.enable_triple_kernel {
+    let multi_kernel_enabled =
+        req.verifier_cfg.enable_triple_kernel || req.verifier_cfg.enable_quad_kernel;
+    if req.structural_only && multi_kernel_enabled {
         return Err(VerifierError::InvalidConfig(
-            "FORBIDDEN_MODE_COMBINATION: --structural-only cannot be combined with --triple-kernel"
+            "FORBIDDEN_MODE_COMBINATION: --structural-only cannot be combined with --triple-kernel or --quad-kernel"
                 .into(),
         ));
     }
@@ -270,10 +272,10 @@ pub fn compile_brick(req: &CompileBrickRequest) -> Result<SynapseBrickCapsule, V
                 "spec or candidate digest drifted during proof verification".into(),
             ));
         }
-        let mode = if req.verifier_cfg.enable_triple_kernel {
+        let mode = if multi_kernel_enabled {
             if !rep.triple_kernel_report.as_ref().is_some_and(|tk| tk.passed) {
                 return Err(VerifierError::PreflightFailed(
-                    "TRIPLE_KERNEL_REQUIRED: triple-kernel report missing or failed".into(),
+                    "TRIPLE_KERNEL_REQUIRED: multi-kernel report missing or failed".into(),
                 ));
             }
             ProofGateMode::TripleKernelVerified

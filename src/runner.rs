@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use crate::harness::{
 use crate::lexer::{scan_candidate_proof, StaticScanReport, ToolchainTier};
 use crate::sandbox::{
     base_lean_flags, resolve_lean_binary, run_sandboxed_lean, sanitize_diagnostics,
-    SandboxIsolation, SandboxPolicy, ScratchDirGuard, DEFAULT_LEAN_MEM_MB,
+    validate_lean_paths, SandboxIsolation, SandboxPolicy, ScratchDirGuard, DEFAULT_LEAN_MEM_MB,
     DEFAULT_MAX_HEARTBEATS, DEFAULT_MAX_REC_DEPTH, DEFAULT_RLIMIT_AS_BYTES,
     DEFAULT_RLIMIT_FSIZE_BYTES, DEFAULT_RLIMIT_NOFILE, DEFAULT_TIMEOUT_MS, DEFAULT_TOOLCHAIN_DIR,
 };
@@ -24,26 +25,39 @@ use crate::sha256::{
     random_nonce_hex, read_utf8_safe, sha256_file_safe, sha256_hex, MAX_CANDIDATE_BYTES,
     MAX_SPEC_OR_MANIFEST_BYTES, MAX_TOOLCHAIN_BIN_BYTES,
 };
-use crate::triple_kernel::{run_triple_kernel_on_scratch, TripleKernelReport};
+use crate::triple_kernel::{
+    run_triple_kernel_on_scratch_with_zero_trust, KernelPolicy, TripleKernelReport,
+};
+
+pub const MIN_JOBS: usize = 1;
+pub const MAX_JOBS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct VerifierConfig {
     pub lean_bin: Option<PathBuf>,
+    pub leanexport_bin: Option<PathBuf>,
+    pub conron_bin: Option<PathBuf>,
+    pub nanoda_bin: Option<PathBuf>,
+    pub conleche_bin: Option<PathBuf>,
     pub tier: ToolchainTier,
     pub axiom_profile: AxiomProfile,
     pub max_heartbeats: u64,
     pub max_rec_depth: u32,
     pub lean_mem_mb: u32,
     pub lean_threads: u32,
+    pub jobs: usize,
     pub rlimit_as_bytes: u64,
     pub rlimit_fsize_bytes: u64,
     pub rlimit_nofile: u64,
     pub rlimit_nproc: Option<u64>,
     pub sandbox_isolation: SandboxIsolation,
     pub extra_ro_paths: Vec<PathBuf>,
+    pub lean_paths: Vec<PathBuf>,
     pub timeout_ms: u64,
     pub require_zero_trust_replay: bool,
     pub enable_triple_kernel: bool,
+    pub enable_quad_kernel: bool,
+    pub kernel_policy: KernelPolicy,
     pub extra_forbidden_markers: Vec<Box<str>>,
 }
 
@@ -51,21 +65,29 @@ impl Default for VerifierConfig {
     fn default() -> Self {
         Self {
             lean_bin: None,
+            leanexport_bin: None,
+            conron_bin: None,
+            nanoda_bin: None,
+            conleche_bin: None,
             tier: ToolchainTier::TierACore,
             axiom_profile: AxiomProfile::Constructive,
             max_heartbeats: DEFAULT_MAX_HEARTBEATS,
             max_rec_depth: DEFAULT_MAX_REC_DEPTH,
             lean_mem_mb: DEFAULT_LEAN_MEM_MB,
             lean_threads: 1,
+            jobs: 1,
             rlimit_as_bytes: DEFAULT_RLIMIT_AS_BYTES,
             rlimit_fsize_bytes: DEFAULT_RLIMIT_FSIZE_BYTES,
             rlimit_nofile: DEFAULT_RLIMIT_NOFILE,
             rlimit_nproc: None,
             sandbox_isolation: SandboxIsolation::Auto,
             extra_ro_paths: Vec::new(),
+            lean_paths: Vec::new(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             require_zero_trust_replay: true,
             enable_triple_kernel: false,
+            enable_quad_kernel: false,
+            kernel_policy: KernelPolicy::All,
             extra_forbidden_markers: Vec::new(),
         }
     }
@@ -172,6 +194,7 @@ struct RunOverrides {
     max_rec_depth: u32,
     timeout_ms: u64,
     enable_triple_kernel: bool,
+    enable_quad_kernel: bool,
 }
 
 impl RunOverrides {
@@ -183,6 +206,7 @@ impl RunOverrides {
             max_rec_depth: cfg.max_rec_depth,
             timeout_ms: cfg.timeout_ms,
             enable_triple_kernel: cfg.enable_triple_kernel,
+            enable_quad_kernel: cfg.enable_quad_kernel,
         }
     }
 }
@@ -192,19 +216,28 @@ fn make_sandbox_policy(
     ov: RunOverrides,
 ) -> Result<SandboxPolicy, VerifierError> {
     let lean_bin = resolve_lean_binary(cfg.lean_bin.as_deref())?;
+    let _ = validate_lean_paths(&cfg.lean_paths)?;
+    let effective_jobs = cfg.jobs.clamp(MIN_JOBS, MAX_JOBS);
     let policy = SandboxPolicy {
         lean_bin,
         max_heartbeats: ov.max_heartbeats,
         max_rec_depth: ov.max_rec_depth,
         lean_mem_mb: cfg.lean_mem_mb,
         lean_threads: cfg.lean_threads,
-        serialize_workers: true,
+        serialize_workers: effective_jobs <= 1,
         rlimit_as_bytes: cfg.rlimit_as_bytes,
         rlimit_fsize_bytes: cfg.rlimit_fsize_bytes,
         rlimit_nofile: cfg.rlimit_nofile,
         rlimit_nproc: cfg.rlimit_nproc,
         sandbox_isolation: cfg.sandbox_isolation,
         extra_ro_paths: cfg.extra_ro_paths.clone(),
+        lean_paths: cfg.lean_paths.clone(),
+        leanexport_bin: cfg.leanexport_bin.clone(),
+        conron_bin: cfg.conron_bin.clone(),
+        nanoda_bin: cfg.nanoda_bin.clone(),
+        conleche_bin: cfg.conleche_bin.clone(),
+        enable_quad_kernel: ov.enable_quad_kernel,
+        kernel_policy: cfg.kernel_policy,
         timeout_ms: ov.timeout_ms,
     };
     policy.validate_bounds()?;
@@ -279,6 +312,7 @@ pub(crate) fn verify_refutation_inner(
     let mut ov = RunOverrides::from_cfg(cfg);
     ov.axiom_profile = AxiomProfile::Constructive;
     ov.enable_triple_kernel = false;
+    ov.enable_quad_kernel = false;
     verify_candidate_inner(
         problem_id,
         spec_path,
@@ -331,9 +365,10 @@ fn verify_candidate_inner(
     fs::write(&spec_dst, spec_src.as_bytes()).map_err(|source| VerifierError::Io { path: spec_dst, source })?;
     fs::write(&cand_dst, candidate_src.as_bytes()).map_err(|source| VerifierError::Io { path: cand_dst, source })?;
 
+    let enable_multi_kernel = ov.enable_triple_kernel || ov.enable_quad_kernel;
     let use_trust_zero = cfg.require_zero_trust_replay
         || polarity == TargetPolarity::NegatedRefutation
-        || ov.enable_triple_kernel;
+        || enable_multi_kernel;
 
     let mut args_spec = base_lean_flags(&policy, &scratch.path, use_trust_zero);
     args_spec.extend(["-o".to_owned(), "Spec.olean".to_owned(), "Spec.lean".to_owned()]);
@@ -439,13 +474,14 @@ fn verify_candidate_inner(
     }
 
     let mut triple_report: Option<TripleKernelReport> = None;
-    if ov.enable_triple_kernel {
-        let tk = run_triple_kernel_on_scratch(
+    if enable_multi_kernel {
+        let tk = run_triple_kernel_on_scratch_with_zero_trust(
             &scratch.path,
             "VerifyHarness",
             &checked_ident,
             EXPECTED_TARGET_TYPE_CONST,
             ov.axiom_profile,
+            zero_trust_passed,
             &policy,
             &cfg.extra_forbidden_markers,
         )?;
@@ -492,6 +528,57 @@ fn verify_candidate_inner(
     })
 }
 
+/// Executes `f` across `items` on a bounded `std::thread::scope` pool (`1..=16` workers),
+/// preserving exact manifest index order in the returned vector.
+pub(crate) fn run_bounded_pool<T, R, F>(
+    items: &[T],
+    jobs: usize,
+    f: F,
+) -> Result<Vec<R>, VerifierError>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R, VerifierError> + Sync,
+{
+    let worker_count = jobs.clamp(MIN_JOBS, MAX_JOBS).min(items.len().max(1));
+    if worker_count <= 1 || items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let cursor = Mutex::new(0_usize);
+    let slots: Vec<Mutex<Option<Result<R, VerifierError>>>> =
+        (0..items.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = {
+                    let mut guard = cursor.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard >= items.len() {
+                        return;
+                    }
+                    let cur = *guard;
+                    *guard += 1;
+                    cur
+                };
+                let res = f(&items[idx]);
+                let mut slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(res);
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(items.len());
+    for slot_mx in slots {
+        let res = slot_mx
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| VerifierError::PreflightFailed("WORKER_POOL_MISSING_SLOT".into()))?;
+        out.push(res?);
+    }
+    Ok(out)
+}
+
 pub fn verify_suite_manifest(
     manifest_path: &Path,
     base_cfg: &VerifierConfig,
@@ -500,19 +587,22 @@ pub fn verify_suite_manifest(
     let raw = read_utf8_safe(manifest_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
     let manifest: SuiteManifest = serde_json::from_str(&raw)?;
     let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut results = Vec::with_capacity(manifest.problems.len());
-    let mut passed = 0_usize;
 
     let base_ov = RunOverrides::from_cfg(base_cfg);
-    for prob in &manifest.problems {
+    let results = run_bounded_pool(&manifest.problems, base_cfg.jobs, |prob| {
+        let tier = if base_ov.tier == ToolchainTier::TierBMathlib {
+            ToolchainTier::TierBMathlib
+        } else {
+            prob.tier
+        };
         let ov = RunOverrides {
             axiom_profile: prob.axiom_profile,
-            tier: prob.tier,
+            tier,
             ..base_ov
         };
         let spec_p = base_dir.join(prob.spec_rel_path.as_ref());
         let cand_p = base_dir.join(prob.reference_proof_rel_path.as_ref());
-        let rep = verify_candidate_inner(
+        verify_candidate_inner(
             &prob.problem_id,
             &spec_p,
             &cand_p,
@@ -520,12 +610,9 @@ pub fn verify_suite_manifest(
             ov,
             prob.class_b_bound.as_ref(),
             TargetPolarity::Direct,
-        )?;
-        if rep.passed {
-            passed += 1;
-        }
-        results.push(rep);
-    }
+        )
+    })?;
+    let passed = results.iter().filter(|r| r.passed).count();
 
     let total = results.len();
     Ok(SuiteSummaryReport {
@@ -547,19 +634,17 @@ pub fn run_redteam_manifest(
     let raw = read_utf8_safe(manifest_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
     let manifest: RedteamManifest = serde_json::from_str(&raw)?;
     let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut cases = Vec::with_capacity(manifest.exploits.len());
-    let mut blocked_count = 0_usize;
-    let mut matched_count = 0_usize;
 
     let ov = RunOverrides {
         max_heartbeats: 50_000,
         max_rec_depth: 512,
         timeout_ms: base_cfg.timeout_ms.min(8_000),
         enable_triple_kernel: false,
+        enable_quad_kernel: false,
         ..RunOverrides::from_cfg(base_cfg)
     };
 
-    for exp in manifest.exploits {
+    let cases = run_bounded_pool(&manifest.exploits, base_cfg.jobs, |exp| {
         let spec_p = base_dir.join(exp.spec_rel_path.as_ref());
         let cand_p = base_dir.join(exp.candidate_rel_path.as_ref());
         let rep = verify_candidate_inner(
@@ -577,23 +662,19 @@ pub fn run_redteam_manifest(
                 .stage_failed
                 .as_deref()
                 .is_some_and(|s| s.starts_with(exp.expected_stage_prefix.as_ref()));
-        if blocked {
-            blocked_count += 1;
-        }
-        if matched {
-            matched_count += 1;
-        }
-        cases.push(RedteamCaseResult {
-            exploit_id: exp.exploit_id,
+        Ok(RedteamCaseResult {
+            exploit_id: exp.exploit_id.clone(),
             blocked,
-            expected_stage_prefix: exp.expected_stage_prefix,
+            expected_stage_prefix: exp.expected_stage_prefix.clone(),
             actual_stage_failed: rep.stage_failed,
             error_sig: rep.error_sig,
             matched_expected_stage: matched,
             wall_ms: rep.wall_ms,
-        });
-    }
+        })
+    })?;
 
+    let blocked_count = cases.iter().filter(|c| c.blocked).count();
+    let matched_count = cases.iter().filter(|c| c.matched_expected_stage).count();
     let total = cases.len();
     Ok(RedteamSummaryReport {
         suite_id: manifest.suite_id,

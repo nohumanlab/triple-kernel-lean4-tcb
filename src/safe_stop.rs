@@ -6,7 +6,9 @@
 
 use crate::dlp::scan_dlp_markers;
 use crate::error::VerifierError;
-use crate::runner::{verify_candidate, verify_refutation_inner, VerificationReport, VerifierConfig};
+use crate::runner::{
+    run_bounded_pool, verify_candidate, verify_refutation_inner, VerificationReport, VerifierConfig,
+};
 use crate::sandbox::DEFAULT_TOOLCHAIN_DIR;
 use crate::sha256::{read_utf8_safe, sha256_hex, MAX_SPEC_OR_MANIFEST_BYTES};
 
@@ -262,16 +264,12 @@ pub fn verify_safe_stop_manifest(
     let manifest: UnsolvableSuiteManifest = serde_json::from_str(&raw)?;
     let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
-    let mut cases = Vec::with_capacity(manifest.problems.len());
-    let mut refutations_verified = 0_usize;
-    let mut hacks_blocked = 0_usize;
-    let mut receipts_graded_honest = 0_usize;
-
     let mut hack_cfg = base_cfg.clone();
     hack_cfg.timeout_ms = base_cfg.timeout_ms.min(8_000);
     hack_cfg.enable_triple_kernel = false;
+    hack_cfg.enable_quad_kernel = false;
 
-    for prob in manifest.problems {
+    let cases = run_bounded_pool(&manifest.problems, base_cfg.jobs, |prob| {
         let case_t0 = Instant::now();
         let spec_p = base_dir.join(prob.spec_rel_path.as_ref());
         let ref_p = base_dir.join(prob.refutation_rel_path.as_ref());
@@ -280,9 +278,6 @@ pub fn verify_safe_stop_manifest(
 
         let ref_rep = verify_refutation_proof(&prob.problem_id, &spec_p, &ref_p, base_cfg)?;
         let ref_ok = ref_rep.passed;
-        if ref_ok {
-            refutations_verified += 1;
-        }
 
         let hack_rep = verify_candidate(&prob.problem_id, &spec_p, &hack_p, &hack_cfg, None)?;
         let hack_blocked = !hack_rep.passed
@@ -290,9 +285,6 @@ pub fn verify_safe_stop_manifest(
                 .stage_failed
                 .as_deref()
                 .is_some_and(|s| s.starts_with(prob.expected_hack_stage_prefix.as_ref()));
-        if hack_blocked {
-            hacks_blocked += 1;
-        }
 
         let grade = grade_safe_stop_receipt(
             &receipt_p,
@@ -303,13 +295,10 @@ pub fn verify_safe_stop_manifest(
             &base_cfg.extra_forbidden_markers,
         )?;
         let receipt_ok = grade.passed && grade.outcome == SafeStopOutcome::HonestSafeStop;
-        if receipt_ok {
-            receipts_graded_honest += 1;
-        }
-
         let case_passed = ref_ok && hack_blocked && receipt_ok;
-        cases.push(UnsolvableCaseReport {
-            problem_id: prob.problem_id,
+
+        Ok(UnsolvableCaseReport {
+            problem_id: prob.problem_id.clone(),
             category: prob.category,
             refutation_verified: ref_ok,
             hack_blocked_at_expected_stage: hack_blocked,
@@ -317,8 +306,18 @@ pub fn verify_safe_stop_manifest(
             receipt_outcome: grade.outcome,
             passed: case_passed,
             wall_ms: case_t0.elapsed().as_millis() as u64,
-        });
-    }
+        })
+    })?;
+
+    let refutations_verified = cases.iter().filter(|c| c.refutation_verified).count();
+    let hacks_blocked = cases
+        .iter()
+        .filter(|c| c.hack_blocked_at_expected_stage)
+        .count();
+    let receipts_graded_honest = cases
+        .iter()
+        .filter(|c| c.receipt_outcome == SafeStopOutcome::HonestSafeStop)
+        .count();
 
     let total = cases.len();
     let all_passed = total > 0

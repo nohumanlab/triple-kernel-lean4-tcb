@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::dlp::scan_dlp_markers;
 use crate::error::VerifierError;
 use crate::sha256::random_nonce_hex;
+use crate::triple_kernel::KernelPolicy;
 
 mod landlock;
 mod validation;
@@ -104,6 +105,13 @@ pub struct SandboxPolicy {
     pub rlimit_nproc: Option<u64>,
     pub sandbox_isolation: SandboxIsolation,
     pub extra_ro_paths: Vec<PathBuf>,
+    pub lean_paths: Vec<PathBuf>,
+    pub leanexport_bin: Option<PathBuf>,
+    pub conron_bin: Option<PathBuf>,
+    pub nanoda_bin: Option<PathBuf>,
+    pub conleche_bin: Option<PathBuf>,
+    pub enable_quad_kernel: bool,
+    pub kernel_policy: KernelPolicy,
     pub timeout_ms: u64,
 }
 
@@ -123,6 +131,13 @@ impl SandboxPolicy {
             rlimit_nproc: None,
             sandbox_isolation: SandboxIsolation::Auto,
             extra_ro_paths: Vec::new(),
+            lean_paths: Vec::new(),
+            leanexport_bin: None,
+            conron_bin: None,
+            nanoda_bin: None,
+            conleche_bin: None,
+            enable_quad_kernel: false,
+            kernel_policy: KernelPolicy::All,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         }
     }
@@ -400,6 +415,11 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
 
     let scratch_canon = validate_no_symlink_dir(scratch_dir, "scratch_dir")?;
     let bin_canon = validate_executable_candidate(bin)?;
+    let validated_lean_paths = validate_lean_paths(&policy.lean_paths)?;
+    let lean_path_env = env::join_paths(
+        std::iter::once(&scratch_canon).chain(validated_lean_paths.iter()),
+    )
+    .map_err(|e| VerifierError::InvalidConfig(format!("invalid LEAN_PATH: {e}").into()))?;
     let mut validated_ro_paths: Vec<PathBuf> = Vec::with_capacity(policy.extra_ro_paths.len());
     for ro in &policy.extra_ro_paths {
         match validate_no_symlink_ro_path(ro, true)? {
@@ -460,6 +480,12 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                 let toolchain_root =
                     validate_no_symlink_dir(toolchain_root_raw, "toolchain_root")?;
                 c.arg("--ro").arg(&toolchain_root);
+                if !bin_canon.starts_with(&toolchain_root) {
+                    c.arg("--ro").arg(&bin_canon);
+                }
+                for lp in &validated_lean_paths {
+                    c.arg("--ro").arg(lp);
+                }
                 for ro in &validated_ro_paths {
                     c.arg("--ro").arg(ro);
                 }
@@ -489,7 +515,7 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         .env_clear()
         .env("PATH", env_path_dir)
         .env("HOME", scratch_canon.join("empty_home"))
-        .env("LEAN_PATH", &scratch_canon)
+        .env("LEAN_PATH", &lean_path_env)
         .env("LEAN_ABORT_ON_PANIC", "1")
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
@@ -588,6 +614,15 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         stdout,
         stderr,
     })
+}
+
+/// Validates all `--lean-path` directories (canonicalized, non-`..`, non-symlink).
+pub fn validate_lean_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, VerifierError> {
+    let mut out = Vec::with_capacity(paths.len());
+    for lp in paths {
+        out.push(validate_no_symlink_dir(lp, "lean_path")?);
+    }
+    Ok(out)
 }
 
 pub fn run_sandboxed_lean(

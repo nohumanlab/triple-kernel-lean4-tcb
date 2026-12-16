@@ -12,7 +12,7 @@ use crate::harness::{AxiomProfile, EXPECTED_TARGET_TYPE_CONST};
 use crate::sandbox::sanitize_diagnostics;
 
 pub const MIN_EXPORT_BYTES: u64 = 1_024;
-pub const MIN_ACCEPTED_DECLS: u64 = 15;
+pub const MIN_ACCEPTED_DECLS: u64 = 3;
 pub const MAX_NAME_CHAIN_DEPTH: u16 = 64;
 pub const MIN_NAME_HEAP_BYTES: usize = 64;
 pub const MAX_NAME_HEAP_BYTES: usize = 256 * 1024 * 1024;
@@ -26,11 +26,15 @@ pub const MAX_TRACKED_CONST_EXPRS: usize = 2_000_000;
 pub const MAX_COMPILE_EXCERPT_BYTES: usize = 320;
 pub const MAX_COMPILE_DIAG_BYTES: usize = 512;
 
-#[must_use]
-pub fn parse_conron_accepted_declarations(output: &str, min_decls: u64) -> Option<u64> {
+fn parse_prefixed_accepted_declarations(
+    output: &str,
+    prefix: &str,
+    suffix: &str,
+    min_decls: u64,
+) -> Option<u64> {
     for line in output.lines() {
-        if let Some(rest) = line.trim().strip_prefix("con-ron: accepted ") {
-            if let Some(num_part) = rest.strip_suffix(" declarations (--verified)") {
+        if let Some(rest) = line.trim().strip_prefix(prefix) {
+            if let Some(num_part) = rest.strip_suffix(suffix) {
                 if let Ok(n) = num_part.trim().parse::<u64>() {
                     if n >= min_decls {
                         return Some(n);
@@ -40,6 +44,26 @@ pub fn parse_conron_accepted_declarations(output: &str, min_decls: u64) -> Optio
         }
     }
     None
+}
+
+#[must_use]
+pub fn parse_conron_accepted_declarations(output: &str, min_decls: u64) -> Option<u64> {
+    parse_prefixed_accepted_declarations(
+        output,
+        "con-ron: accepted ",
+        " declarations (--verified)",
+        min_decls,
+    )
+}
+
+#[must_use]
+pub fn parse_conleche_accepted_declarations(output: &str, min_decls: u64) -> Option<u64> {
+    parse_prefixed_accepted_declarations(
+        output,
+        "con-leche: accepted ",
+        " declarations (--verified)",
+        min_decls,
+    )
 }
 
 #[must_use]

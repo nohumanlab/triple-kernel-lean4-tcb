@@ -7,12 +7,15 @@ use std::process::ExitCode;
 use triple_kernel_lean4_tcb::brick_capsule::{compile_brick, CompileBrickRequest};
 use triple_kernel_lean4_tcb::error::VerifierError;
 use triple_kernel_lean4_tcb::harness::AxiomProfile;
+use triple_kernel_lean4_tcb::lexer::ToolchainTier;
 use triple_kernel_lean4_tcb::runner::{
-    run_redteam_manifest, verify_candidate, verify_suite_manifest, VerifierConfig,
+    run_redteam_manifest, verify_candidate, verify_suite_manifest, VerifierConfig, MAX_JOBS,
+    MIN_JOBS,
 };
 use triple_kernel_lean4_tcb::safe_stop::verify_safe_stop_manifest;
 use triple_kernel_lean4_tcb::sandbox::{run_sandbox_trampoline, SandboxIsolation};
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
+use triple_kernel_lean4_tcb::triple_kernel::KernelPolicy;
 use triple_kernel_lean4_tcb::wip_triage::{triage_wip, TriageWipRequest};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,23 +27,31 @@ USAGE:
   triple-kernel-lean4-tcb --version | -V
   triple-kernel-lean4-tcb --help | -h
   triple-kernel-lean4-tcb verify-proof --spec <Spec.lean> --candidate <CandidateProof.lean>
-      [--problem-id <id>] [--lean-bin <path>] [--axiom-profile constructive|classical]
+      [--problem-id <id>] [--lean-bin <path>] [--leanexport-bin <path>]
+      [--conron-bin <path>] [--nanoda-bin <path>] [--conleche-bin <path>]
+      [--tier core|mathlib] [--lean-path <dir>] [--axiom-profile constructive|classical]
       [--timeout-ms <250..120000>] [--max-heartbeats <N>] [--forbid-marker <str>]
-      [--sandbox auto|strict|rlimit-only] [--triple-kernel] [--json]
+      [--sandbox auto|strict|rlimit-only] [--triple-kernel] [--quad-kernel]
+      [--kernel-policy all|quorum] [--json]
   triple-kernel-lean4-tcb verify-suite --manifest <manifest.json>
-      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--triple-kernel] [--json]
+      [--lean-bin <path>] [--leanexport-bin <path>] [--conron-bin <path>]
+      [--nanoda-bin <path>] [--conleche-bin <path>] [--tier core|mathlib]
+      [--lean-path <dir>] [--sandbox auto|strict|rlimit-only] [--jobs <1..=16>]
+      [--triple-kernel] [--quad-kernel] [--kernel-policy all|quorum] [--json]
   triple-kernel-lean4-tcb verify-safe-stop --manifest <manifest.json>
-      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--json]
+      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--jobs <1..=16>] [--json]
   triple-kernel-lean4-tcb run-redteam --manifest <redteam_manifest.json>
-      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--json]
+      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--jobs <1..=16>] [--json]
   triple-kernel-lean4-tcb verify-silicon-gate --manifest <false_green_manifest.json> [--json]
   triple-kernel-lean4-tcb compile-brick --spec <Spec.lean> --candidate <Proof.lean>
       --kernel <file> [--silicon-receipt <json>] --out <brick.v1.json>
-      [--problem-id <id>] [--lean-bin <path>] [--axiom-profile constructive|classical]
+      [--problem-id <id>] [--lean-bin <path>] [--leanexport-bin <path>]
+      [--conron-bin <path>] [--nanoda-bin <path>] [--conleche-bin <path>]
+      [--tier core|mathlib] [--lean-path <dir>] [--axiom-profile constructive|classical]
       [--forbid-marker <str>] [--sandbox auto|strict|rlimit-only] [--triple-kernel]
-      [--structural-only] [--json]
+      [--quad-kernel] [--kernel-policy all|quorum] [--structural-only] [--json]
   triple-kernel-lean4-tcb triage-wip --porcelain <file> [--repo-label <slug>]
-      --out <triage_plan.v1.json> [--forbid-marker <str>] [--json]
+      --out <triage_plan.v1.json> [--core-prefix <prefix>] [--forbid-marker <str>] [--json]
 ";
 
 fn take_value<'a>(
@@ -84,6 +95,84 @@ fn parse_sandbox_isolation(raw: &str) -> Result<SandboxIsolation, VerifierError>
     }
 }
 
+fn parse_toolchain_tier(raw: &str) -> Result<ToolchainTier, VerifierError> {
+    match raw {
+        "core" | "tier_a_core" => Ok(ToolchainTier::TierACore),
+        "mathlib" | "tier_b_mathlib" => Ok(ToolchainTier::TierBMathlib),
+        other => Err(VerifierError::InvalidConfig(
+            format!("invalid --tier '{other}' (expected core|mathlib)").into(),
+        )),
+    }
+}
+
+fn parse_kernel_policy(raw: &str) -> Result<KernelPolicy, VerifierError> {
+    match raw {
+        "all" => Ok(KernelPolicy::All),
+        "quorum" => Ok(KernelPolicy::Quorum),
+        other => Err(VerifierError::InvalidConfig(
+            format!("invalid --kernel-policy '{other}' (expected all|quorum)").into(),
+        )),
+    }
+}
+
+fn parse_jobs(raw: &str) -> Result<usize, VerifierError> {
+    let n = raw.parse::<usize>().map_err(|_| {
+        VerifierError::InvalidConfig(format!("invalid --jobs '{raw}' (expected 1..=16)").into())
+    })?;
+    if !(MIN_JOBS..=MAX_JOBS).contains(&n) {
+        return Err(VerifierError::InvalidConfig(
+            format!("invalid --jobs '{n}' (expected {MIN_JOBS}..={MAX_JOBS})").into(),
+        ));
+    }
+    Ok(n)
+}
+
+fn try_parse_multi_kernel_flag(
+    flag: &str,
+    args: &[String],
+    idx: &mut usize,
+    cfg: &mut VerifierConfig,
+) -> Result<bool, VerifierError> {
+    match flag {
+        "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, idx, "--lean-bin")?)),
+        "--leanexport-bin" => {
+            cfg.leanexport_bin = Some(PathBuf::from(take_value(args, idx, "--leanexport-bin")?));
+        }
+        "--conron-bin" => {
+            cfg.conron_bin = Some(PathBuf::from(take_value(args, idx, "--conron-bin")?));
+        }
+        "--nanoda-bin" => {
+            cfg.nanoda_bin = Some(PathBuf::from(take_value(args, idx, "--nanoda-bin")?));
+        }
+        "--conleche-bin" => {
+            cfg.conleche_bin = Some(PathBuf::from(take_value(args, idx, "--conleche-bin")?));
+        }
+        "--tier" => {
+            let raw = take_value(args, idx, "--tier")?;
+            cfg.tier = parse_toolchain_tier(raw)?;
+        }
+        "--lean-path" => {
+            cfg.lean_paths
+                .push(PathBuf::from(take_value(args, idx, "--lean-path")?));
+        }
+        "--sandbox" => {
+            let raw = take_value(args, idx, "--sandbox")?;
+            cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+        }
+        "--triple-kernel" => cfg.enable_triple_kernel = true,
+        "--quad-kernel" => {
+            cfg.enable_quad_kernel = true;
+            cfg.enable_triple_kernel = true;
+        }
+        "--kernel-policy" => {
+            let raw = take_value(args, idx, "--kernel-policy")?;
+            cfg.kernel_policy = parse_kernel_policy(raw)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn run_cli(args: &[String]) -> Result<u8, VerifierError> {
     let Some(cmd) = args.first().map(String::as_str) else {
         eprint!("{USAGE}");
@@ -121,7 +210,12 @@ fn cmd_verify_proof(args: &[String]) -> Result<u8, VerifierError> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        if try_parse_multi_kernel_flag(flag, args, &mut i, &mut cfg)? {
+            i += 1;
+            continue;
+        }
+        match flag {
             "--help" | "-h" => {
                 print!("{USAGE}");
                 return Ok(0);
@@ -131,7 +225,6 @@ fn cmd_verify_proof(args: &[String]) -> Result<u8, VerifierError> {
                 candidate = Some(PathBuf::from(take_value(args, &mut i, "--candidate")?));
             }
             "--problem-id" => problem_id = take_value(args, &mut i, "--problem-id")?.to_owned(),
-            "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
             "--axiom-profile" => {
                 let raw = take_value(args, &mut i, "--axiom-profile")?;
                 cfg.axiom_profile = parse_axiom_profile(raw)?;
@@ -152,11 +245,6 @@ fn cmd_verify_proof(args: &[String]) -> Result<u8, VerifierError> {
                 let m = take_value(args, &mut i, "--forbid-marker")?;
                 cfg.extra_forbidden_markers.push(m.into());
             }
-            "--sandbox" => {
-                let raw = take_value(args, &mut i, "--sandbox")?;
-                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
-            }
-            "--triple-kernel" => cfg.enable_triple_kernel = true,
             "--json" => json_out = true,
             other => {
                 return Err(VerifierError::InvalidConfig(
@@ -189,18 +277,21 @@ fn cmd_verify_suite(args: &[String]) -> Result<u8, VerifierError> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        if try_parse_multi_kernel_flag(flag, args, &mut i, &mut cfg)? {
+            i += 1;
+            continue;
+        }
+        match flag {
             "--help" | "-h" => {
                 print!("{USAGE}");
                 return Ok(0);
             }
             "--manifest" => manifest = Some(PathBuf::from(take_value(args, &mut i, "--manifest")?)),
-            "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
-            "--sandbox" => {
-                let raw = take_value(args, &mut i, "--sandbox")?;
-                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            "--jobs" => {
+                let raw = take_value(args, &mut i, "--jobs")?;
+                cfg.jobs = parse_jobs(raw)?;
             }
-            "--triple-kernel" => cfg.enable_triple_kernel = true,
             "--json" => json_out = true,
             other => {
                 return Err(VerifierError::InvalidConfig(
@@ -242,6 +333,10 @@ fn cmd_verify_safe_stop(args: &[String]) -> Result<u8, VerifierError> {
             "--sandbox" => {
                 let raw = take_value(args, &mut i, "--sandbox")?;
                 cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            }
+            "--jobs" => {
+                let raw = take_value(args, &mut i, "--jobs")?;
+                cfg.jobs = parse_jobs(raw)?;
             }
             "--json" => json_out = true,
             other => {
@@ -291,6 +386,10 @@ fn cmd_run_redteam(args: &[String]) -> Result<u8, VerifierError> {
             "--sandbox" => {
                 let raw = take_value(args, &mut i, "--sandbox")?;
                 cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            }
+            "--jobs" => {
+                let raw = take_value(args, &mut i, "--jobs")?;
+                cfg.jobs = parse_jobs(raw)?;
             }
             "--json" => json_out = true,
             other => {
@@ -370,7 +469,12 @@ fn cmd_compile_brick(args: &[String]) -> Result<u8, VerifierError> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        if try_parse_multi_kernel_flag(flag, args, &mut i, &mut cfg)? {
+            i += 1;
+            continue;
+        }
+        match flag {
             "--help" | "-h" => {
                 print!("{USAGE}");
                 return Ok(0);
@@ -386,7 +490,6 @@ fn cmd_compile_brick(args: &[String]) -> Result<u8, VerifierError> {
             }
             "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--problem-id" => problem_id = take_value(args, &mut i, "--problem-id")?.into(),
-            "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
             "--axiom-profile" => {
                 let raw = take_value(args, &mut i, "--axiom-profile")?;
                 cfg.axiom_profile = parse_axiom_profile(raw)?;
@@ -395,11 +498,6 @@ fn cmd_compile_brick(args: &[String]) -> Result<u8, VerifierError> {
                 let m = take_value(args, &mut i, "--forbid-marker")?;
                 cfg.extra_forbidden_markers.push(m.into());
             }
-            "--sandbox" => {
-                let raw = take_value(args, &mut i, "--sandbox")?;
-                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
-            }
-            "--triple-kernel" => cfg.enable_triple_kernel = true,
             "--structural-only" => structural_only = true,
             "--json" => json_out = true,
             other => {
@@ -444,6 +542,7 @@ fn cmd_triage_wip(args: &[String]) -> Result<u8, VerifierError> {
     let mut repo_label: Option<Box<str>> = None;
     let mut out: Option<PathBuf> = None;
     let mut extra_forbidden_markers: Vec<Box<str>> = Vec::new();
+    let mut extra_core_prefixes: Vec<Box<str>> = Vec::new();
     let mut json_out = false;
 
     let mut i = 0;
@@ -458,6 +557,10 @@ fn cmd_triage_wip(args: &[String]) -> Result<u8, VerifierError> {
             }
             "--repo-label" => repo_label = Some(take_value(args, &mut i, "--repo-label")?.into()),
             "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--core-prefix" => {
+                let p = take_value(args, &mut i, "--core-prefix")?;
+                extra_core_prefixes.push(p.into());
+            }
             "--forbid-marker" => {
                 let m = take_value(args, &mut i, "--forbid-marker")?;
                 extra_forbidden_markers.push(m.into());
@@ -478,6 +581,7 @@ fn cmd_triage_wip(args: &[String]) -> Result<u8, VerifierError> {
         repo_label,
         out_path: out.ok_or_else(|| VerifierError::InvalidConfig("missing --out".into()))?,
         extra_forbidden_markers,
+        extra_core_prefixes,
     };
     let plan = triage_wip(&req)?;
     if json_out {
