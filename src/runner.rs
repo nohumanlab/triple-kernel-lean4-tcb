@@ -552,40 +552,53 @@ where
     }
 
     let cursor = Mutex::new(0_usize);
-    let slots: Vec<Mutex<Option<Result<R, VerifierError>>>> =
-        (0..items.len()).map(|_| Mutex::new(None)).collect();
+    let mut ordered: Vec<Option<Result<R, VerifierError>>> =
+        (0..items.len()).map(|_| None).collect();
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let idx = {
-                    let mut guard = cursor.lock().unwrap_or_else(|e| e.into_inner());
-                    if *guard >= items.len() {
-                        return;
+    let worker_batches: Vec<Vec<(usize, Result<R, VerifierError>)>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = {
+                            let mut guard = cursor.lock().unwrap_or_else(|e| e.into_inner());
+                            if *guard >= items.len() {
+                                break;
+                            }
+                            let cur = *guard;
+                            *guard += 1;
+                            cur
+                        };
+                        let res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&items[idx])))
+                                .unwrap_or_else(|_| {
+                                    Err(VerifierError::PreflightFailed(
+                                        "WORKER_POOL_PANIC: worker thread panicked during bounded pool execution"
+                                            .into(),
+                                    ))
+                                });
+                        local.push((idx, res));
                     }
-                    let cur = *guard;
-                    *guard += 1;
-                    cur
-                };
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&items[idx])))
-                    .unwrap_or_else(|_| {
-                        Err(VerifierError::PreflightFailed(
-                            "WORKER_POOL_PANIC: worker thread panicked during bounded pool execution"
-                                .into(),
-                        ))
-                    });
-                let mut slot = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                *slot = Some(res);
-            });
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+    for batch in worker_batches {
+        for (idx, res) in batch {
+            ordered[idx] = Some(res);
         }
-    });
+    }
 
     let mut out = Vec::with_capacity(items.len());
-    for slot_mx in slots {
-        let res = slot_mx
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-            .ok_or_else(|| VerifierError::PreflightFailed("WORKER_POOL_MISSING_SLOT".into()))?;
+    for slot in ordered {
+        let res = slot.ok_or_else(|| VerifierError::PreflightFailed("WORKER_POOL_MISSING_SLOT".into()))?;
         out.push(res?);
     }
     Ok(out)

@@ -79,6 +79,7 @@ pub struct BrickTriagePlan {
 pub struct TriageWipRequest {
     pub porcelain_path: PathBuf,
     pub repo_label: Option<Box<str>>,
+    /// Destination path written atomically via `write_bytes_atomic_safe` (`O_NOFOLLOW` temp + `fsync` + `rename`).
     pub out_path: PathBuf,
     pub extra_forbidden_markers: Vec<Box<str>>,
     pub extra_core_prefixes: Vec<Box<str>>,
