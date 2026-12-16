@@ -11,14 +11,16 @@ use triple_kernel_lean4_tcb::harness::{
     parse_and_validate_axioms, AxiomProfile, WitnessValidBinding,
 };
 use triple_kernel_lean4_tcb::lexer::{scan_candidate_proof, ToolchainTier};
+use triple_kernel_lean4_tcb::sandbox::{run_sandboxed_bin, SandboxIsolation, SandboxPolicy};
 use triple_kernel_lean4_tcb::sha256::{open_regular_file_safe, sha256_hex};
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
 use triple_kernel_lean4_tcb::tokenizer::{
     extract_witness_from_tokens, tokenize_lean4, LexToken,
 };
 use triple_kernel_lean4_tcb::triple_kernel::{
-    audit_ndjson_export_stream, parse_conron_accepted_declarations,
-    parse_nanoda_checked_declarations, DEFAULT_MAX_NAME_HEAP_BYTES,
+    audit_ndjson_export_stream, audit_ndjson_export_stream_typed,
+    parse_conron_accepted_declarations, parse_nanoda_checked_declarations,
+    DEFAULT_MAX_NAME_HEAP_BYTES,
 };
 
 #[test]
@@ -109,6 +111,7 @@ fn harness_blocks_signature_hijack_and_disallowed_classical_axiom() -> Result<()
     );
     assert!(ident.starts_with("_nhl_checked_"));
     assert!(code.contains("Spec.ValidWitness CandidateProof.witness = true := rfl"));
+    assert!(code.contains("And.left (And.intro (@CandidateProof.solution)"));
 
     let decoy = "-- theorem witness_valid : Spec.ValidWitness witness = true := rfl\n";
     assert_eq!(detect_witness_valid_binding(decoy)?, WitnessValidBinding::DirectRfl);
@@ -219,4 +222,173 @@ fn zero_copy_tokenizer_handles_utf8_nested_comments_witness_and_malformed_inputs
     assert!(interp
         .iter()
         .any(|r| r.contains("STATIC_INTERPOLATED_STRING_BLOCK")));
+}
+
+#[test]
+fn ndjson_type_audit_enforces_target_type_level_params_and_def_origin() -> Result<(), Box<dyn Error>>
+{
+    let td = TempDir::new()?;
+
+    // 1) Reject thm whose type resolves to `True` instead of `Spec.TargetStatement`.
+    let bad_type_p = td.path().join("bad_type.ndjson");
+    let bad_type = "\
+        {\"in\":1,\"str\":{\"pre\":0,\"str\":\"True\"}}\n\
+        {\"in\":2,\"str\":{\"pre\":0,\"str\":\"Spec\"}}\n\
+        {\"in\":3,\"str\":{\"pre\":2,\"str\":\"TargetStatement\"}}\n\
+        {\"in\":4,\"str\":{\"pre\":0,\"str\":\"_nhl_checked_0000\"}}\n\
+        {\"const\":{\"name\":1,\"us\":[]},\"ie\":10}\n\
+        {\"def\":{\"name\":3,\"levelParams\":[],\"type\":0,\"value\":10}}\n\
+        {\"thm\":{\"name\":4,\"levelParams\":[],\"type\":10,\"value\":10}}\n";
+    fs::write(&bad_type_p, bad_type)?;
+    let err = audit_ndjson_export_stream_typed(
+        &bad_type_p,
+        "_nhl_checked_0000",
+        Some("Spec.TargetStatement"),
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("NDJSON_TARGET_TYPE_MISMATCH"));
+
+    // 2) Reject thm with non-empty levelParams.
+    let poly_p = td.path().join("poly.ndjson");
+    let poly = "\
+        {\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n\
+        {\"in\":2,\"str\":{\"pre\":0,\"str\":\"Spec\"}}\n\
+        {\"in\":3,\"str\":{\"pre\":2,\"str\":\"TargetStatement\"}}\n\
+        {\"in\":4,\"str\":{\"pre\":0,\"str\":\"_nhl_checked_0000\"}}\n\
+        {\"const\":{\"name\":3,\"us\":[]},\"ie\":10}\n\
+        {\"def\":{\"name\":3,\"levelParams\":[],\"type\":0,\"value\":10}}\n\
+        {\"thm\":{\"name\":4,\"levelParams\":[1],\"type\":10,\"value\":10}}\n";
+    fs::write(&poly_p, poly)?;
+    let err = audit_ndjson_export_stream_typed(
+        &poly_p,
+        "_nhl_checked_0000",
+        Some("Spec.TargetStatement"),
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("NDJSON_TARGET_UNIV_POLY"));
+
+    // 3) Reject Spec.TargetStatement declared as axiom.
+    let ax_spec_p = td.path().join("ax_spec.ndjson");
+    let ax_spec = "\
+        {\"in\":2,\"str\":{\"pre\":0,\"str\":\"Spec\"}}\n\
+        {\"in\":3,\"str\":{\"pre\":2,\"str\":\"TargetStatement\"}}\n\
+        {\"in\":4,\"str\":{\"pre\":0,\"str\":\"_nhl_checked_0000\"}}\n\
+        {\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"type\":0}}\n\
+        {\"const\":{\"name\":3,\"us\":[]},\"ie\":10}\n\
+        {\"thm\":{\"name\":4,\"levelParams\":[],\"type\":10,\"value\":10}}\n";
+    fs::write(&ax_spec_p, ax_spec)?;
+    assert!(audit_ndjson_export_stream_typed(
+        &ax_spec_p,
+        "_nhl_checked_0000",
+        Some("Spec.TargetStatement"),
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    )
+    .is_err());
+
+    // 4) Reject thm with isUnsafe: true.
+    let unsafe_thm_p = td.path().join("unsafe_thm.ndjson");
+    let unsafe_thm = "\
+        {\"in\":4,\"str\":{\"pre\":0,\"str\":\"_nhl_checked_0000\"}}\n\
+        {\"thm\":{\"isUnsafe\":true,\"levelParams\":[],\"name\":4,\"type\":0,\"value\":0}}\n";
+    fs::write(&unsafe_thm_p, unsafe_thm)?;
+    let err = audit_ndjson_export_stream_typed(
+        &unsafe_thm_p,
+        "_nhl_checked_0000",
+        Some("Spec.TargetStatement"),
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("NDJSON_UNSAFE_DECL"));
+
+    // 5) Accept valid non-polymorphic Spec.TargetStatement def + const type (>= 20 records).
+    let ok_p = td.path().join("valid.ndjson");
+    let mut ok_body = String::from(
+        "{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"}}}\n\
+         {\"in\":1,\"str\":{\"pre\":0,\"str\":\"Spec\"}}\n\
+         {\"in\":2,\"str\":{\"pre\":1,\"str\":\"TargetStatement\"}}\n\
+         {\"in\":3,\"str\":{\"pre\":0,\"str\":\"_nhl_checked_0000\"}}\n\
+         {\"ie\":1,\"sort\":0}\n",
+    );
+    for idx in 10..26 {
+        ok_body.push_str(&format!("{{\"in\":{idx},\"str\":{{\"pre\":0,\"str\":\"p{idx}\"}}}}\n"));
+    }
+    ok_body.push_str(
+        "{\"const\":{\"name\":2,\"us\":[]},\"ie\":20}\n\
+         {\"def\":{\"name\":2,\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":1}}\n\
+         {\"thm\":{\"name\":3,\"levelParams\":[],\"type\":20,\"value\":20}}\n",
+    );
+    fs::write(&ok_p, ok_body)?;
+    let (present, axioms) = audit_ndjson_export_stream_typed(
+        &ok_p,
+        "_nhl_checked_0000",
+        Some("Spec.TargetStatement"),
+        AxiomProfile::Constructive,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    )?;
+    assert!(present);
+    assert!(axioms.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_strict_blocks_sibling_read_and_allows_scratch() -> Result<(), Box<dyn Error>> {
+    // Ensure Cargo builds the binary target used as the __sandbox-exec trampoline.
+    let _trampoline_bin = Path::new(env!("CARGO_BIN_EXE_triple-kernel-lean4-tcb"));
+
+    let scratch_td = TempDir::new()?;
+    let outside_td = TempDir::new()?;
+    let allowed_file = scratch_td.path().join("allowed.txt");
+    let sibling_file = outside_td.path().join("secret.txt");
+    fs::write(&allowed_file, "inside_ok\n")?;
+    fs::write(&sibling_file, "outside_secret\n")?;
+
+    let policy = SandboxPolicy {
+        lean_bin: Path::new("/usr/bin/env").to_path_buf(),
+        max_heartbeats: 200_000,
+        max_rec_depth: 1_000,
+        lean_mem_mb: 1_024,
+        lean_threads: 1,
+        serialize_workers: false,
+        rlimit_as_bytes: 2 * 1024 * 1024 * 1024,
+        rlimit_fsize_bytes: 16 * 1024 * 1024,
+        rlimit_nofile: 128,
+        rlimit_nproc: None,
+        sandbox_isolation: SandboxIsolation::Strict,
+        extra_ro_paths: Vec::new(),
+        timeout_ms: 5_000,
+    };
+
+    let ok_res = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[allowed_file.as_os_str()],
+        Path::new("/bin"),
+        scratch_td.path(),
+        &policy,
+        None,
+    )?;
+    assert_eq!(ok_res.exit_code, Some(0), "stderr: {}", ok_res.stderr);
+    assert_eq!(ok_res.stdout, "inside_ok\n");
+
+    let denied_res = run_sandboxed_bin(
+        Path::new("/bin/cat"),
+        &[sibling_file.as_os_str()],
+        Path::new("/bin"),
+        scratch_td.path(),
+        &policy,
+        None,
+    )?;
+    assert_ne!(denied_res.exit_code, Some(0));
+    assert!(
+        denied_res.stderr.contains("Permission denied"),
+        "expected Permission denied, got stderr: {}",
+        denied_res.stderr
+    );
+    Ok(())
 }

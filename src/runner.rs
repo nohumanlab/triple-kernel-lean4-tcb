@@ -15,14 +15,15 @@ use crate::harness::{
 };
 use crate::lexer::{scan_candidate_proof, StaticScanReport, ToolchainTier};
 use crate::sandbox::{
-    base_lean_flags, resolve_lean_binary, run_sandboxed_lean, sanitize_diagnostics, SandboxPolicy,
-    ScratchDirGuard, DEFAULT_TOOLCHAIN_DIR, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+    base_lean_flags, resolve_lean_binary, run_sandboxed_lean, sanitize_diagnostics,
+    SandboxIsolation, SandboxPolicy, ScratchDirGuard, DEFAULT_TOOLCHAIN_DIR, MAX_TIMEOUT_MS,
+    MIN_TIMEOUT_MS,
 };
 use crate::sha256::{
     random_nonce_hex, read_utf8_safe, sha256_file_safe, sha256_hex, MAX_CANDIDATE_BYTES,
     MAX_SPEC_OR_MANIFEST_BYTES, MAX_TOOLCHAIN_BIN_BYTES,
 };
-use crate::triple_kernel::{run_triple_kernel_audit, TripleKernelReport};
+use crate::triple_kernel::{run_triple_kernel_on_scratch, TripleKernelReport};
 
 #[derive(Debug, Clone)]
 pub struct VerifierConfig {
@@ -36,6 +37,9 @@ pub struct VerifierConfig {
     pub rlimit_as_bytes: u64,
     pub rlimit_fsize_bytes: u64,
     pub rlimit_nofile: u64,
+    pub rlimit_nproc: Option<u64>,
+    pub sandbox_isolation: SandboxIsolation,
+    pub extra_ro_paths: Vec<PathBuf>,
     pub timeout_ms: u64,
     pub require_zero_trust_replay: bool,
     pub enable_triple_kernel: bool,
@@ -55,6 +59,9 @@ impl Default for VerifierConfig {
             rlimit_as_bytes: 16 * 1024 * 1024 * 1024,
             rlimit_fsize_bytes: 64 * 1024 * 1024,
             rlimit_nofile: 256,
+            rlimit_nproc: None,
+            sandbox_isolation: SandboxIsolation::Auto,
+            extra_ro_paths: Vec::new(),
             timeout_ms: 20_000,
             require_zero_trust_replay: true,
             enable_triple_kernel: false,
@@ -77,6 +84,7 @@ pub struct VerificationReport {
     pub axiom_report: Option<AxiomAuditReport>,
     pub zero_trust_replay_passed: bool,
     pub triple_kernel_report: Option<TripleKernelReport>,
+    pub sandbox_mode: Box<str>,
     pub sanitized_diagnostics: Box<str>,
     pub wall_ms: u64,
 }
@@ -202,6 +210,9 @@ fn make_sandbox_policy(
         rlimit_as_bytes: cfg.rlimit_as_bytes,
         rlimit_fsize_bytes: cfg.rlimit_fsize_bytes,
         rlimit_nofile: cfg.rlimit_nofile,
+        rlimit_nproc: cfg.rlimit_nproc,
+        sandbox_isolation: cfg.sandbox_isolation,
+        extra_ro_paths: cfg.extra_ro_paths.clone(),
         timeout_ms: ov.timeout_ms,
     })
 }
@@ -224,6 +235,7 @@ fn fail_report(
     axiom_report: Option<AxiomAuditReport>,
     zero_trust_replay_passed: bool,
     triple_kernel_report: Option<TripleKernelReport>,
+    sandbox_mode: &str,
     diag: Box<str>,
     t0: Instant,
 ) -> VerificationReport {
@@ -240,6 +252,7 @@ fn fail_report(
         axiom_report,
         zero_trust_replay_passed,
         triple_kernel_report,
+        sandbox_mode: sandbox_mode.into(),
         sanitized_diagnostics: diag,
         wall_ms: t0.elapsed().as_millis() as u64,
     }
@@ -293,6 +306,7 @@ fn verify_candidate_inner(
     polarity: TargetPolarity,
 ) -> Result<VerificationReport, VerifierError> {
     let t0 = Instant::now();
+    let sandbox_mode = cfg.sandbox_isolation.mode_label();
     let spec_src = read_utf8_safe(spec_path, MAX_SPEC_OR_MANIFEST_BYTES)?;
     let spec_sha_pre = sha256_hex(spec_src.as_bytes());
     let candidate_src = read_utf8_safe(candidate_path, MAX_CANDIDATE_BYTES)?;
@@ -302,7 +316,7 @@ fn verify_candidate_inner(
         scan_candidate_proof(&candidate_src, ov.tier, &cfg.extra_forbidden_markers);
     if !static_report.passed {
         let joined = static_report.reasons.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("; ");
-        return Ok(fail_report(problem_id, "stage1_static_gate", "STATIC_REJECT", spec_sha_pre, candidate_sha, static_report, None, None, false, None, joined.into_boxed_str(), t0));
+        return Ok(fail_report(problem_id, "stage1_static_gate", "STATIC_REJECT", spec_sha_pre, candidate_sha, static_report, None, None, false, None, sandbox_mode, joined.into_boxed_str(), t0));
     }
 
     let mut falsifier_report: Option<FalsifierReport> = None;
@@ -310,7 +324,7 @@ fn verify_candidate_inner(
         let frep = run_falsifier(b_spec, static_report.witness_json_line.as_deref(), &candidate_src);
         if !frep.passed {
             let msg: Box<str> = frep.counterexample.as_deref().unwrap_or("FALSIFIER_REJECT").into();
-            return Ok(fail_report(problem_id, "stage2_falsifier", "FALSIFIER_COUNTEREXAMPLE", spec_sha_pre, candidate_sha, static_report, Some(frep), None, false, None, msg, t0));
+            return Ok(fail_report(problem_id, "stage2_falsifier", "FALSIFIER_COUNTEREXAMPLE", spec_sha_pre, candidate_sha, static_report, Some(frep), None, false, None, sandbox_mode, msg, t0));
         }
         falsifier_report = Some(frep);
     }
@@ -323,16 +337,16 @@ fn verify_candidate_inner(
     fs::write(&spec_dst, spec_src.as_bytes()).map_err(|source| VerifierError::Io { path: spec_dst, source })?;
     fs::write(&cand_dst, candidate_src.as_bytes()).map_err(|source| VerifierError::Io { path: cand_dst, source })?;
 
-    let mut args_spec = base_lean_flags(&policy, &scratch.path, false);
+    let mut args_spec = base_lean_flags(&policy, &scratch.path, true);
     args_spec.extend(["-o".to_owned(), "Spec.olean".to_owned(), "Spec.lean".to_owned()]);
     let res_spec = run_sandboxed_lean(&policy, &scratch.path, &args_spec)?;
     if res_spec.timed_out || res_spec.exit_code != Some(0) {
         let diag = sanitize_diagnostics(&format!("{}\n{}", res_spec.stdout, res_spec.stderr), &scratch.path, &cfg.extra_forbidden_markers);
         let sig = if res_spec.timed_out { "SPEC_TIMEOUT" } else { "SPEC_COMPILE_ERROR" };
-        return Ok(fail_report(problem_id, "stage3a_spec_compile", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
+        return Ok(fail_report(problem_id, "stage3a_spec_compile", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, sandbox_mode, diag, t0));
     }
 
-    let mut args_cand = base_lean_flags(&policy, &scratch.path, false);
+    let mut args_cand = base_lean_flags(&policy, &scratch.path, true);
     args_cand.extend(["-o".to_owned(), "CandidateProof.olean".to_owned(), "CandidateProof.lean".to_owned()]);
     let res_cand = run_sandboxed_lean(&policy, &scratch.path, &args_cand)?;
     if res_cand.timed_out || res_cand.exit_code != Some(0) {
@@ -349,7 +363,7 @@ fn verify_candidate_inner(
             "LEAN_COMPILE_ERROR"
         };
         let diag = sanitize_diagnostics(&combined, &scratch.path, &cfg.extra_forbidden_markers);
-        return Ok(fail_report(problem_id, "stage3b_candidate_compile", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
+        return Ok(fail_report(problem_id, "stage3b_candidate_compile", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, sandbox_mode, diag, t0));
     }
 
     let nonce = random_nonce_hex();
@@ -364,14 +378,18 @@ fn verify_candidate_inner(
     let harness_dst = scratch.path.join("VerifyHarness.lean");
     fs::write(&harness_dst, harness_src.as_bytes()).map_err(|source| VerifierError::Io { path: harness_dst, source })?;
 
-    let mut args_h = base_lean_flags(&policy, &scratch.path, false);
-    args_h.push("VerifyHarness.lean".to_owned());
+    let mut args_h = base_lean_flags(&policy, &scratch.path, true);
+    args_h.extend([
+        "-o".to_owned(),
+        "VerifyHarness.olean".to_owned(),
+        "VerifyHarness.lean".to_owned(),
+    ]);
     let res_h = run_sandboxed_lean(&policy, &scratch.path, &args_h)?;
     if res_h.timed_out || res_h.exit_code != Some(0) {
         let combined = format!("{}\n{}", res_h.stdout, res_h.stderr).replace(checked_ident.as_ref(), "<harness_checked>");
         let diag = sanitize_diagnostics(&combined, &scratch.path, &cfg.extra_forbidden_markers);
         let sig = if res_h.timed_out { "HARNESS_TIMEOUT" } else { "STATEMENT_SIGNATURE_MISMATCH" };
-        return Ok(fail_report(problem_id, "stage4_type_parity_harness", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, diag, t0));
+        return Ok(fail_report(problem_id, "stage4_type_parity_harness", sig, spec_sha_pre, candidate_sha, static_report, falsifier_report, None, false, None, sandbox_mode, diag, t0));
     }
 
     let axiom_report = match polarity {
@@ -382,43 +400,26 @@ fn verify_candidate_inner(
     };
     if !axiom_report.passed {
         let diag: Box<str> = axiom_report.reason.as_deref().unwrap_or("AXIOM_AUDIT_FAILED").into();
-        return Ok(fail_report(problem_id, "stage4_axiom_audit", "AXIOM_DISALLOWED", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, diag, t0));
+        return Ok(fail_report(problem_id, "stage4_axiom_audit", "AXIOM_DISALLOWED", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, sandbox_mode, diag, t0));
     }
 
-    let mut zero_trust_passed = true;
-    if cfg.require_zero_trust_replay || polarity == TargetPolarity::NegatedRefutation {
-        let mut args_zt = base_lean_flags(&policy, &scratch.path, true);
-        args_zt.push("VerifyHarness.lean".to_owned());
-        let res_zt = run_sandboxed_lean(&policy, &scratch.path, &args_zt)?;
-        let zt_ax = match polarity {
-            TargetPolarity::Direct => {
-                parse_and_validate_axioms(&res_zt.stdout, &checked_ident, ov.axiom_profile)
-            }
-            TargetPolarity::NegatedRefutation => {
-                parse_and_validate_refutation_axioms(&res_zt.stdout, &checked_ident, ov.axiom_profile)
-            }
-        };
-        zero_trust_passed = !res_zt.timed_out && res_zt.exit_code == Some(0) && zt_ax.passed;
-        if !zero_trust_passed {
-            let combined = format!("{}\n{}", res_zt.stdout, res_zt.stderr)
-                .replace(checked_ident.as_ref(), "<harness_checked>");
-            let diag = sanitize_diagnostics(&combined, &scratch.path, &cfg.extra_forbidden_markers);
-            return Ok(fail_report(problem_id, "stage5_zero_trust_replay", "ZERO_TRUST_REPLAY_FAIL", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, diag, t0));
-        }
-    }
+    // Spec.olean, CandidateProof.olean, and VerifyHarness.olean were all compiled with `--trust=0`.
+    let zero_trust_passed = true;
 
     let mut triple_report: Option<TripleKernelReport> = None;
     if ov.enable_triple_kernel {
-        let tk = run_triple_kernel_audit(
-            &spec_src,
-            &candidate_src,
+        let tk = run_triple_kernel_on_scratch(
+            &scratch.path,
+            "VerifyHarness",
+            &checked_ident,
+            "Spec.TargetStatement",
             ov.axiom_profile,
             &policy,
             &cfg.extra_forbidden_markers,
         )?;
         if !tk.passed {
             let diag: Box<str> = tk.reason.as_deref().unwrap_or("TRIPLE_KERNEL_REJECT").into();
-            return Ok(fail_report(problem_id, "stage5b_triple_kernel", "TRIPLE_KERNEL_REJECT", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), zero_trust_passed, Some(tk), diag, t0));
+            return Ok(fail_report(problem_id, "stage5b_triple_kernel", "TRIPLE_KERNEL_REJECT", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), zero_trust_passed, Some(tk), sandbox_mode, diag, t0));
         }
         triple_report = Some(tk);
     }
@@ -444,6 +445,7 @@ fn verify_candidate_inner(
         axiom_report: Some(axiom_report),
         zero_trust_replay_passed: zero_trust_passed,
         triple_kernel_report: triple_report,
+        sandbox_mode: sandbox_mode.into(),
         sanitized_diagnostics: "KERNEL_VERIFIED_OK".into(),
         wall_ms: t0.elapsed().as_millis() as u64,
     })

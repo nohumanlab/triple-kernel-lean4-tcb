@@ -22,6 +22,8 @@ pub const MIN_EXPORT_BYTES: u64 = 1_024;
 pub const MIN_ACCEPTED_DECLS: u64 = 15;
 pub const MAX_NAME_CHAIN_DEPTH: u16 = 64;
 pub const DEFAULT_MAX_NAME_HEAP_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_TRACKED_CONST_EXPRS: usize = 2_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConronReport {
@@ -84,11 +86,66 @@ pub fn parse_nanoda_checked_declarations(output: &str, min_decls: u64) -> Option
 /// `(target_decl_present, axioms_found)` returned by streaming NDJSON audit.
 pub type NdjsonAuditOutcome = (bool, Box<[Box<str>]>);
 
-/// Audits `leanexport` NDJSON streamingly: bounds name depth (`<= 64`) and heap bytes,
-/// rejects `"isUnsafe": true`, enforces `axiom_profile`, and confirms `target_decl` is `"thm"`.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    path: &Path,
+) -> Result<bool, VerifierError> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().map_err(|source| VerifierError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if available.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(VerifierError::InvalidConfig(
+                    format!("NDJSON_LINE_TOO_LARGE: line exceeds {max_bytes} bytes").into(),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(true);
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(VerifierError::InvalidConfig(
+                format!("NDJSON_LINE_TOO_LARGE: line exceeds {max_bytes} bytes").into(),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+/// Audits `leanexport` NDJSON streamingly: bounds line length (`<= 1 MiB`), name depth (`<= 64`),
+/// name heap bytes, and tracked const expressions (`<= 2_000_000`), rejects `"isUnsafe": true`,
+/// enforces `axiom_profile`, and confirms `target_decl` is `"thm"` with `Spec.TargetStatement` type.
 pub fn audit_ndjson_export_stream(
     export_path: &Path,
     target_decl: &str,
+    axiom_profile: AxiomProfile,
+    max_name_heap_bytes: usize,
+) -> Result<NdjsonAuditOutcome, VerifierError> {
+    audit_ndjson_export_stream_typed(
+        export_path,
+        target_decl,
+        Some("Spec.TargetStatement"),
+        axiom_profile,
+        max_name_heap_bytes,
+    )
+}
+
+/// Audits `leanexport` NDJSON streamingly with optional strict type-constant checking on `target_decl`.
+pub fn audit_ndjson_export_stream_typed(
+    export_path: &Path,
+    target_decl: &str,
+    expected_type_const: Option<&str>,
     axiom_profile: AxiomProfile,
     max_name_heap_bytes: usize,
 ) -> Result<NdjsonAuditOutcome, VerifierError> {
@@ -96,17 +153,20 @@ pub fn audit_ndjson_export_stream(
         path: export_path.to_path_buf(),
         source,
     })?;
+    let mut reader = BufReader::new(f);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4_096);
     let mut names: HashMap<u64, (Box<str>, u16)> = HashMap::with_capacity(4_096);
     names.insert(0, ("".into(), 0));
+    let mut const_exprs: HashMap<u64, (u64, usize)> = HashMap::with_capacity(4_096);
     let mut total_name_bytes = 0_usize;
     let mut axioms_found: Vec<Box<str>> = Vec::new();
     let mut target_found = false;
+    let mut expected_type_def_seen = false;
     let mut record_lines = 0_u64;
 
-    for line_res in BufReader::new(f).lines() {
-        let line = line_res.map_err(|source| VerifierError::Io {
-            path: export_path.to_path_buf(),
-            source,
+    while read_bounded_line(&mut reader, &mut line_buf, MAX_NDJSON_LINE_BYTES, export_path)? {
+        let line = std::str::from_utf8(&line_buf).map_err(|_| {
+            VerifierError::InvalidConfig("NDJSON_INVALID_UTF8: non-UTF-8 line in leanexport".into())
         })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -150,9 +210,32 @@ pub fn audit_ndjson_export_stream(
             continue;
         }
 
-        for kind in ["axiom", "def", "opaque"] {
+        if let Some(ie) = val.get("ie").and_then(Value::as_u64) {
+            if let Some(const_obj) = val.get("const") {
+                let name_id = const_obj.get("name").and_then(Value::as_u64).unwrap_or(0);
+                let us_len = const_obj
+                    .get("us")
+                    .and_then(Value::as_array)
+                    .map_or(usize::MAX, Vec::len);
+                if !const_exprs.contains_key(&ie) && const_exprs.len() >= MAX_TRACKED_CONST_EXPRS {
+                    return Err(VerifierError::InvalidConfig(
+                        format!(
+                            "NDJSON_CONST_EXPR_CAP_EXCEEDED: > {MAX_TRACKED_CONST_EXPRS} tracked const exprs"
+                        )
+                        .into(),
+                    ));
+                }
+                const_exprs.insert(ie, (name_id, us_len));
+            }
+            continue;
+        }
+
+        for kind in ["axiom", "def", "opaque", "thm"] {
             if let Some(k_obj) = val.get(kind) {
-                if k_obj.get("isUnsafe").and_then(Value::as_bool) == Some(true) {
+                let is_unsafe = k_obj.get("isUnsafe").and_then(Value::as_bool) == Some(true)
+                    || (kind == "def"
+                        && k_obj.get("safety").and_then(Value::as_str) == Some("unsafe"));
+                if is_unsafe {
                     return Err(VerifierError::ImmutableViolation(
                         format!("NDJSON_UNSAFE_DECL: unsafe '{kind}' in kernel export").into(),
                     ));
@@ -178,10 +261,64 @@ pub fn audit_ndjson_export_stream(
             continue;
         }
 
+        if let Some(def_obj) = val.get("def") {
+            if let Some(expected) = expected_type_const {
+                let name_id = def_obj.get("name").and_then(Value::as_u64).unwrap_or(0);
+                if names.get(&name_id).map(|(s, _)| s.as_ref()) == Some(expected) {
+                    expected_type_def_seen = true;
+                }
+            }
+            continue;
+        }
+
         if let Some(thm_obj) = val.get("thm") {
             let name_id = thm_obj.get("name").and_then(Value::as_u64).unwrap_or(0);
             if names.get(&name_id).map(|(s, _)| s.as_ref()) == Some(target_decl) {
+                let lp_empty = thm_obj
+                    .get("levelParams")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                if !lp_empty {
+                    return Err(VerifierError::InvalidConfig(
+                        format!(
+                            "NDJSON_TARGET_UNIV_POLY: '{target_decl}' must have empty levelParams"
+                        )
+                        .into(),
+                    ));
+                }
+                if let Some(expected) = expected_type_const {
+                    let type_ok = thm_obj
+                        .get("type")
+                        .and_then(Value::as_u64)
+                        .and_then(|type_id| const_exprs.get(&type_id))
+                        .is_some_and(|&(type_name_id, us_len)| {
+                            us_len == 0
+                                && names.get(&type_name_id).map(|(s, _)| s.as_ref())
+                                    == Some(expected)
+                        });
+                    if !type_ok {
+                        return Err(VerifierError::InvalidConfig(
+                            format!(
+                                "NDJSON_TARGET_TYPE_MISMATCH: '{target_decl}' type is not non-polymorphic '{expected}'"
+                            )
+                            .into(),
+                        ));
+                    }
+                }
                 target_found = true;
+            }
+        }
+    }
+
+    if target_found {
+        if let Some(expected) = expected_type_const {
+            if !expected_type_def_seen {
+                return Err(VerifierError::InvalidConfig(
+                    format!(
+                        "NDJSON_TARGET_TYPE_DEF_MISSING: '{expected}' was not exported as 'def'"
+                    )
+                    .into(),
+                ));
             }
         }
     }
@@ -234,6 +371,196 @@ fn create_private_file(path: &Path) -> Result<File, VerifierError> {
     })
 }
 
+struct ToolchainBins<'a> {
+    bin_dir: &'a Path,
+    leanexport_bin: std::path::PathBuf,
+    conron_bin: std::path::PathBuf,
+    nanoda_bin: std::path::PathBuf,
+}
+
+fn resolve_toolchain_bins(policy: &SandboxPolicy) -> Result<ToolchainBins<'_>, VerifierError> {
+    let bin_dir = policy.lean_bin.parent().ok_or_else(|| {
+        VerifierError::PreflightFailed("lean binary has no parent directory".into())
+    })?;
+    Ok(ToolchainBins {
+        bin_dir,
+        leanexport_bin: bin_dir.join("leanexport"),
+        conron_bin: bin_dir.join("con-ron"),
+        nanoda_bin: bin_dir.join("nanoda_bin"),
+    })
+}
+
+/// Runs `leanexport` + strict typed NDJSON audit + `con-ron` + `nanoda_bin` directly on
+/// pre-compiled `.olean` artifacts in `scratch_dir`, with pre/post SHA-256 parity across
+/// `lean`, `leanexport`, `con-ron`, and `nanoda_bin`.
+pub fn run_triple_kernel_on_scratch(
+    scratch_dir: &Path,
+    module_name: &str,
+    export_target: &str,
+    expected_type_const: &str,
+    axiom_profile: AxiomProfile,
+    policy: &SandboxPolicy,
+    extra_forbidden_markers: &[Box<str>],
+) -> Result<TripleKernelReport, VerifierError> {
+    let t0 = Instant::now();
+    let bins = resolve_toolchain_bins(policy)?;
+
+    let lean_sha_pre = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let export_bin_sha_pre = sha256_file_safe(&bins.leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let conron_sha_pre = sha256_file_safe(&bins.conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let nanoda_sha_pre = sha256_file_safe(&bins.nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+
+    let export_p = scratch_dir.join("export.ndjson");
+    let out_file = create_private_file(&export_p)?;
+    let exp_args = [module_name, "--", export_target];
+    let exp_res = run_sandboxed_bin(
+        &bins.leanexport_bin,
+        &exp_args,
+        bins.bin_dir,
+        scratch_dir,
+        policy,
+        Some(out_file),
+    )?;
+    if exp_res.exit_code != Some(0) || exp_res.timed_out {
+        let diag = sanitize_diagnostics(
+            &exp_res.stderr,
+            scratch_dir,
+            extra_forbidden_markers,
+        );
+        let msg = format!("LEANEXPORT_FAILED: {diag}");
+        return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+    }
+
+    let export_bytes = fs::metadata(&export_p).map_or(0, |m| m.len());
+    if export_bytes < MIN_EXPORT_BYTES {
+        return Ok(fail_triple(
+            conron_sha_pre,
+            nanoda_sha_pre,
+            t0,
+            "EXPORT_TOO_SMALL: empty or truncated NDJSON",
+        ));
+    }
+    let export_sha = sha256_file_safe(&export_p, policy.rlimit_fsize_bytes)?;
+    let (target_present, axioms_found) = match audit_ndjson_export_stream_typed(
+        &export_p,
+        export_target,
+        Some(expected_type_const),
+        axiom_profile,
+        DEFAULT_MAX_NAME_HEAP_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = format!("{e}");
+            return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
+        }
+    };
+    if !target_present {
+        return Ok(fail_triple(
+            conron_sha_pre,
+            nanoda_sha_pre,
+            t0,
+            "TARGET_THM_MISSING: target declaration absent from NDJSON export",
+        ));
+    }
+
+    let cr_args = ["--verified", "--jobs=1", "export.ndjson"];
+    let cr_res = run_sandboxed_bin(
+        &bins.conron_bin,
+        &cr_args,
+        bins.bin_dir,
+        scratch_dir,
+        policy,
+        None,
+    )?;
+    let cr_out = format!("{}\n{}", cr_res.stdout, cr_res.stderr);
+    let cr_decls = parse_conron_accepted_declarations(&cr_out, MIN_ACCEPTED_DECLS);
+    let cr_passed = cr_res.exit_code == Some(0) && !cr_res.timed_out && cr_decls.is_some();
+    let cr_reason = (!cr_passed).then(|| {
+        let diag = sanitize_diagnostics(&cr_out, scratch_dir, extra_forbidden_markers);
+        format!("CONRON_REJECTED(code={:?}): {diag}", cr_res.exit_code).into_boxed_str()
+    });
+
+    let nanoda_cfg_p = scratch_dir.join("nanoda_cfg.json");
+    let cfg_json = serde_json::json!({
+        "export_file_path": "export.ndjson",
+        "use_stdin": false,
+        "permitted_axioms": axiom_profile.allowed_axioms(),
+        "unpermitted_axiom_hard_error": true,
+        "nat_extension": true,
+        "string_extension": true,
+        "print_success_message": true
+    });
+    let mut cfg_file = create_private_file(&nanoda_cfg_p)?;
+    let cfg_bytes = serde_json::to_vec(&cfg_json)?;
+    cfg_file
+        .write_all(&cfg_bytes)
+        .map_err(|source| VerifierError::Io {
+            path: nanoda_cfg_p,
+            source,
+        })?;
+    drop(cfg_file);
+
+    let n_args = ["nanoda_cfg.json"];
+    let n_res = run_sandboxed_bin(
+        &bins.nanoda_bin,
+        &n_args,
+        bins.bin_dir,
+        scratch_dir,
+        policy,
+        None,
+    )?;
+    let n_out = format!("{}\n{}", n_res.stdout, n_res.stderr);
+    let n_decls = parse_nanoda_checked_declarations(&n_out, MIN_ACCEPTED_DECLS);
+    let n_passed = n_res.exit_code == Some(0) && !n_res.timed_out && n_decls.is_some();
+    let n_reason = (!n_passed).then(|| {
+        let diag = sanitize_diagnostics(&n_out, scratch_dir, extra_forbidden_markers);
+        format!("NANODA_REJECTED(code={:?}): {diag}", n_res.exit_code).into_boxed_str()
+    });
+
+    let lean_sha_post = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let export_bin_sha_post = sha256_file_safe(&bins.leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let conron_sha_post = sha256_file_safe(&bins.conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let nanoda_sha_post = sha256_file_safe(&bins.nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    if lean_sha_pre != lean_sha_post
+        || export_bin_sha_pre != export_bin_sha_post
+        || conron_sha_pre != conron_sha_post
+        || nanoda_sha_pre != nanoda_sha_post
+    {
+        return Err(VerifierError::ImmutableViolation(
+            "TOOLCHAIN_BINARY_DRIFT: checker binary mutated during triple-kernel audit".into(),
+        ));
+    }
+
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    let passed = cr_passed && n_passed;
+    let combined_reason = match (cr_reason.as_deref(), n_reason.as_deref()) {
+        (Some(c), Some(n)) => Some(format!("con-ron: {c} | nanoda: {n}").into_boxed_str()),
+        (Some(c), None) => Some(format!("con-ron: {c}").into_boxed_str()),
+        (None, Some(n)) => Some(format!("nanoda: {n}").into_boxed_str()),
+        (None, None) => None,
+    };
+
+    Ok(TripleKernelReport {
+        passed,
+        conron: ConronReport {
+            passed: cr_passed,
+            declarations_accepted: cr_decls.unwrap_or(0),
+            target_decl_present: target_present,
+            axioms_found,
+            export_bytes,
+            export_ndjson_sha256: export_sha,
+            conron_bin_sha256: conron_sha_post,
+            wall_ms,
+            reason: cr_reason,
+        },
+        nanoda_passed: n_passed,
+        nanoda_declarations: n_decls.unwrap_or(0),
+        nanoda_bin_sha256: nanoda_sha_post,
+        wall_ms,
+        reason: combined_reason,
+    })
+}
+
 /// Runs `lean --trust=0` + `leanexport` + NDJSON audit + `con-ron` + `nanoda_bin`
 /// with pre/post binary SHA-256 verification across all 4 toolchain binaries.
 pub fn run_triple_kernel_audit(
@@ -244,17 +571,9 @@ pub fn run_triple_kernel_audit(
     extra_forbidden_markers: &[Box<str>],
 ) -> Result<TripleKernelReport, VerifierError> {
     let t0 = Instant::now();
-    let bin_dir = policy.lean_bin.parent().ok_or_else(|| {
-        VerifierError::PreflightFailed("lean binary has no parent directory".into())
-    })?;
-    let leanexport_bin = bin_dir.join("leanexport");
-    let conron_bin = bin_dir.join("con-ron");
-    let nanoda_bin = bin_dir.join("nanoda_bin");
-
-    let lean_sha_pre = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    let export_bin_sha_pre = sha256_file_safe(&leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    let conron_sha_pre = sha256_file_safe(&conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    let nanoda_sha_pre = sha256_file_safe(&nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let bins = resolve_toolchain_bins(policy)?;
+    let conron_sha_pre = sha256_file_safe(&bins.conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
+    let nanoda_sha_pre = sha256_file_safe(&bins.nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
 
     let scratch = ScratchDirGuard::create_secure()?;
     let harness_src = "import Spec\nimport CandidateProof\nnamespace ParanoidHarness\n\
@@ -299,7 +618,14 @@ pub fn run_triple_kernel_audit(
             olean_name,
             src_name,
         ];
-        let res = run_sandboxed_bin(&policy.lean_bin, &c_args, bin_dir, &scratch.path, policy, None)?;
+        let res = run_sandboxed_bin(
+            &policy.lean_bin,
+            &c_args,
+            bins.bin_dir,
+            &scratch.path,
+            policy,
+            None,
+        )?;
         if res.exit_code != Some(0) || res.timed_out {
             let diag = sanitize_diagnostics(
                 &format!("{} {}", res.stdout, res.stderr),
@@ -311,138 +637,13 @@ pub fn run_triple_kernel_audit(
         }
     }
 
-    let export_p = scratch.path.join("export.ndjson");
-    let out_file = create_private_file(&export_p)?;
-    let exp_args = ["ParanoidHarness", "--", export_target];
-    let exp_res = run_sandboxed_bin(
-        &leanexport_bin,
-        &exp_args,
-        bin_dir,
+    run_triple_kernel_on_scratch(
         &scratch.path,
-        policy,
-        Some(out_file),
-    )?;
-    if exp_res.exit_code != Some(0) || exp_res.timed_out {
-        let diag = sanitize_diagnostics(
-            &exp_res.stderr,
-            &scratch.path,
-            extra_forbidden_markers,
-        );
-        let msg = format!("LEANEXPORT_FAILED: {diag}");
-        return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
-    }
-
-    let export_bytes = fs::metadata(&export_p).map_or(0, |m| m.len());
-    if export_bytes < MIN_EXPORT_BYTES {
-        return Ok(fail_triple(
-            conron_sha_pre,
-            nanoda_sha_pre,
-            t0,
-            "EXPORT_TOO_SMALL: empty or truncated NDJSON",
-        ));
-    }
-    let export_sha = sha256_file_safe(&export_p, policy.rlimit_fsize_bytes)?;
-    let (target_present, axioms_found) = match audit_ndjson_export_stream(
-        &export_p,
+        "ParanoidHarness",
         export_target,
+        "Spec.TargetStatement",
         axiom_profile,
-        DEFAULT_MAX_NAME_HEAP_BYTES,
-    ) {
-        Ok(res) => res,
-        Err(e) => {
-            let msg = format!("{e}");
-            return Ok(fail_triple(conron_sha_pre, nanoda_sha_pre, t0, &msg));
-        }
-    };
-    if !target_present {
-        return Ok(fail_triple(
-            conron_sha_pre,
-            nanoda_sha_pre,
-            t0,
-            "TARGET_THM_MISSING: goal_checked absent from NDJSON export",
-        ));
-    }
-
-    let cr_args = ["--verified", "--jobs=1", "export.ndjson"];
-    let cr_res = run_sandboxed_bin(&conron_bin, &cr_args, bin_dir, &scratch.path, policy, None)?;
-    let cr_out = format!("{}\n{}", cr_res.stdout, cr_res.stderr);
-    let cr_decls = parse_conron_accepted_declarations(&cr_out, MIN_ACCEPTED_DECLS);
-    let cr_passed = cr_res.exit_code == Some(0) && !cr_res.timed_out && cr_decls.is_some();
-    let cr_reason = (!cr_passed).then(|| {
-        let diag = sanitize_diagnostics(&cr_out, &scratch.path, extra_forbidden_markers);
-        format!("CONRON_REJECTED(code={:?}): {diag}", cr_res.exit_code).into_boxed_str()
-    });
-
-    let nanoda_cfg_p = scratch.path.join("nanoda_cfg.json");
-    let cfg_json = serde_json::json!({
-        "export_file_path": "export.ndjson",
-        "use_stdin": false,
-        "permitted_axioms": axiom_profile.allowed_axioms(),
-        "unpermitted_axiom_hard_error": true,
-        "nat_extension": true,
-        "string_extension": true,
-        "print_success_message": true
-    });
-    let mut cfg_file = create_private_file(&nanoda_cfg_p)?;
-    let cfg_bytes = serde_json::to_vec(&cfg_json)?;
-    cfg_file
-        .write_all(&cfg_bytes)
-        .map_err(|source| VerifierError::Io {
-            path: nanoda_cfg_p,
-            source,
-        })?;
-    drop(cfg_file);
-
-    let n_args = ["nanoda_cfg.json"];
-    let n_res = run_sandboxed_bin(&nanoda_bin, &n_args, bin_dir, &scratch.path, policy, None)?;
-    let n_out = format!("{}\n{}", n_res.stdout, n_res.stderr);
-    let n_decls = parse_nanoda_checked_declarations(&n_out, MIN_ACCEPTED_DECLS);
-    let n_passed = n_res.exit_code == Some(0) && !n_res.timed_out && n_decls.is_some();
-    let n_reason = (!n_passed).then(|| {
-        let diag = sanitize_diagnostics(&n_out, &scratch.path, extra_forbidden_markers);
-        format!("NANODA_REJECTED(code={:?}): {diag}", n_res.exit_code).into_boxed_str()
-    });
-
-    let lean_sha_post = sha256_file_safe(&policy.lean_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    let export_bin_sha_post = sha256_file_safe(&leanexport_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    let conron_sha_post = sha256_file_safe(&conron_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    let nanoda_sha_post = sha256_file_safe(&nanoda_bin, MAX_TOOLCHAIN_BIN_BYTES)?;
-    if lean_sha_pre != lean_sha_post
-        || export_bin_sha_pre != export_bin_sha_post
-        || conron_sha_pre != conron_sha_post
-        || nanoda_sha_pre != nanoda_sha_post
-    {
-        return Err(VerifierError::ImmutableViolation(
-            "TOOLCHAIN_BINARY_DRIFT: checker binary mutated during triple-kernel audit".into(),
-        ));
-    }
-
-    let wall_ms = t0.elapsed().as_millis() as u64;
-    let passed = cr_passed && n_passed;
-    let combined_reason = match (cr_reason.as_deref(), n_reason.as_deref()) {
-        (Some(c), Some(n)) => Some(format!("con-ron: {c} | nanoda: {n}").into_boxed_str()),
-        (Some(c), None) => Some(format!("con-ron: {c}").into_boxed_str()),
-        (None, Some(n)) => Some(format!("nanoda: {n}").into_boxed_str()),
-        (None, None) => None,
-    };
-
-    Ok(TripleKernelReport {
-        passed,
-        conron: ConronReport {
-            passed: cr_passed,
-            declarations_accepted: cr_decls.unwrap_or(0),
-            target_decl_present: target_present,
-            axioms_found,
-            export_bytes,
-            export_ndjson_sha256: export_sha,
-            conron_bin_sha256: conron_sha_post,
-            wall_ms,
-            reason: cr_reason,
-        },
-        nanoda_passed: n_passed,
-        nanoda_declarations: n_decls.unwrap_or(0),
-        nanoda_bin_sha256: nanoda_sha_post,
-        wall_ms,
-        reason: combined_reason,
-    })
+        policy,
+        extra_forbidden_markers,
+    )
 }

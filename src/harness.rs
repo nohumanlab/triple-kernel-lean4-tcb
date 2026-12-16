@@ -102,24 +102,18 @@ pub fn build_verify_harness_with_witness_mode(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        match binding {
-            WitnessValidBinding::CandidateWitnessValid => {
-                extra_class_b = format!(
-                    "theorem {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
-                     theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := @CandidateProof.witness_valid\n"
-                );
-                bind_checked = format!(
-                    "theorem {ident} : Spec.TargetStatement :=\n\
-                     \x20 And.left (And.intro (@CandidateProof.solution) (And.intro {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} {HARNESS_WITNESS_PREFIX}valid_{clean_nonce}))\n"
-                );
-            }
-            WitnessValidBinding::DirectRfl => {
-                extra_class_b = format!(
-                    "theorem {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
-                     theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := rfl\n"
-                );
-            }
-        }
+        let valid_rhs = match binding {
+            WitnessValidBinding::CandidateWitnessValid => "@CandidateProof.witness_valid",
+            WitnessValidBinding::DirectRfl => "rfl",
+        };
+        extra_class_b = format!(
+            "theorem {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} : CandidateProof.witness = [{elems}] := rfl\n\
+             theorem {HARNESS_WITNESS_PREFIX}valid_{clean_nonce} : Spec.ValidWitness CandidateProof.witness = true := {valid_rhs}\n"
+        );
+        bind_checked = format!(
+            "theorem {ident} : Spec.TargetStatement :=\n\
+             \x20 And.left (And.intro (@CandidateProof.solution) (And.intro {HARNESS_WITNESS_PREFIX}eq_{clean_nonce} {HARNESS_WITNESS_PREFIX}valid_{clean_nonce}))\n"
+        );
     }
 
     let code = format!(

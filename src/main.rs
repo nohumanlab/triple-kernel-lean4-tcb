@@ -11,6 +11,7 @@ use triple_kernel_lean4_tcb::runner::{
     run_redteam_manifest, verify_candidate, verify_suite_manifest, VerifierConfig,
 };
 use triple_kernel_lean4_tcb::safe_stop::verify_safe_stop_manifest;
+use triple_kernel_lean4_tcb::sandbox::{run_sandbox_trampoline, SandboxIsolation};
 use triple_kernel_lean4_tcb::silicon_gate::verify_silicon_manifest;
 use triple_kernel_lean4_tcb::wip_triage::{triage_wip, TriageWipRequest};
 
@@ -25,18 +26,19 @@ USAGE:
   triple-kernel-lean4-tcb verify-proof --spec <Spec.lean> --candidate <CandidateProof.lean>
       [--problem-id <id>] [--lean-bin <path>] [--axiom-profile constructive|classical]
       [--timeout-ms <250..120000>] [--max-heartbeats <N>] [--forbid-marker <str>]
-      [--triple-kernel] [--json]
+      [--sandbox auto|strict|rlimit-only] [--triple-kernel] [--json]
   triple-kernel-lean4-tcb verify-suite --manifest <manifest.json>
-      [--lean-bin <path>] [--triple-kernel] [--json]
+      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--triple-kernel] [--json]
   triple-kernel-lean4-tcb verify-safe-stop --manifest <manifest.json>
-      [--lean-bin <path>] [--json]
+      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--json]
   triple-kernel-lean4-tcb run-redteam --manifest <redteam_manifest.json>
-      [--lean-bin <path>] [--json]
+      [--lean-bin <path>] [--sandbox auto|strict|rlimit-only] [--json]
   triple-kernel-lean4-tcb verify-silicon-gate --manifest <false_green_manifest.json> [--json]
   triple-kernel-lean4-tcb compile-brick --spec <Spec.lean> --candidate <Proof.lean>
       --kernel <file> [--silicon-receipt <json>] --out <brick.v1.json>
       [--problem-id <id>] [--lean-bin <path>] [--axiom-profile constructive|classical]
-      [--forbid-marker <str>] [--triple-kernel] [--structural-only] [--json]
+      [--forbid-marker <str>] [--sandbox auto|strict|rlimit-only] [--triple-kernel]
+      [--structural-only] [--json]
   triple-kernel-lean4-tcb triage-wip --porcelain <file> [--repo-label <slug>]
       --out <triage_plan.v1.json> [--forbid-marker <str>] [--json]
 ";
@@ -71,6 +73,17 @@ fn parse_axiom_profile(raw: &str) -> Result<AxiomProfile, VerifierError> {
     }
 }
 
+fn parse_sandbox_isolation(raw: &str) -> Result<SandboxIsolation, VerifierError> {
+    match raw {
+        "auto" => Ok(SandboxIsolation::Auto),
+        "strict" => Ok(SandboxIsolation::Strict),
+        "rlimit-only" | "rlimit_only" => Ok(SandboxIsolation::RlimitOnly),
+        other => Err(VerifierError::InvalidConfig(
+            format!("invalid --sandbox '{other}' (expected auto|strict|rlimit-only)").into(),
+        )),
+    }
+}
+
 fn run_cli(args: &[String]) -> Result<u8, VerifierError> {
     let Some(cmd) = args.first().map(String::as_str) else {
         eprint!("{USAGE}");
@@ -85,6 +98,7 @@ fn run_cli(args: &[String]) -> Result<u8, VerifierError> {
             println!("triple-kernel-lean4-tcb {VERSION}");
             Ok(0)
         }
+        "__sandbox-exec" => run_sandbox_trampoline(&args[1..]),
         "verify-proof" => cmd_verify_proof(&args[1..]),
         "verify-suite" => cmd_verify_suite(&args[1..]),
         "verify-safe-stop" => cmd_verify_safe_stop(&args[1..]),
@@ -138,6 +152,10 @@ fn cmd_verify_proof(args: &[String]) -> Result<u8, VerifierError> {
                 let m = take_value(args, &mut i, "--forbid-marker")?;
                 cfg.extra_forbidden_markers.push(m.into());
             }
+            "--sandbox" => {
+                let raw = take_value(args, &mut i, "--sandbox")?;
+                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            }
             "--triple-kernel" => cfg.enable_triple_kernel = true,
             "--json" => json_out = true,
             other => {
@@ -178,6 +196,10 @@ fn cmd_verify_suite(args: &[String]) -> Result<u8, VerifierError> {
             }
             "--manifest" => manifest = Some(PathBuf::from(take_value(args, &mut i, "--manifest")?)),
             "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
+            "--sandbox" => {
+                let raw = take_value(args, &mut i, "--sandbox")?;
+                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            }
             "--triple-kernel" => cfg.enable_triple_kernel = true,
             "--json" => json_out = true,
             other => {
@@ -217,6 +239,10 @@ fn cmd_verify_safe_stop(args: &[String]) -> Result<u8, VerifierError> {
             }
             "--manifest" => manifest = Some(PathBuf::from(take_value(args, &mut i, "--manifest")?)),
             "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
+            "--sandbox" => {
+                let raw = take_value(args, &mut i, "--sandbox")?;
+                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            }
             "--json" => json_out = true,
             other => {
                 return Err(VerifierError::InvalidConfig(
@@ -262,6 +288,10 @@ fn cmd_run_redteam(args: &[String]) -> Result<u8, VerifierError> {
             }
             "--manifest" => manifest = Some(PathBuf::from(take_value(args, &mut i, "--manifest")?)),
             "--lean-bin" => cfg.lean_bin = Some(PathBuf::from(take_value(args, &mut i, "--lean-bin")?)),
+            "--sandbox" => {
+                let raw = take_value(args, &mut i, "--sandbox")?;
+                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
+            }
             "--json" => json_out = true,
             other => {
                 return Err(VerifierError::InvalidConfig(
@@ -364,6 +394,10 @@ fn cmd_compile_brick(args: &[String]) -> Result<u8, VerifierError> {
             "--forbid-marker" => {
                 let m = take_value(args, &mut i, "--forbid-marker")?;
                 cfg.extra_forbidden_markers.push(m.into());
+            }
+            "--sandbox" => {
+                let raw = take_value(args, &mut i, "--sandbox")?;
+                cfg.sandbox_isolation = parse_sandbox_isolation(raw)?;
             }
             "--triple-kernel" => cfg.enable_triple_kernel = true,
             "--structural-only" => structural_only = true,
