@@ -3,6 +3,7 @@
 //! Classifies dirty repository entries into 5 deterministic buckets without touching or mutating
 //! any source repository files, enforcing `expand_blocked = total_dirty > 0` and `auto_deploy = false`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -181,14 +182,15 @@ fn lower_extension(file_name_lower: &str) -> Option<&str> {
     Some(&file_name_lower[dot + 1..])
 }
 
-fn normalize_core_prefix(raw: &str) -> Box<str> {
-    let norm = raw.replace('\\', "/");
-    let trimmed = norm.trim();
-    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    stripped
-        .trim_matches('/')
-        .to_ascii_lowercase()
-        .into_boxed_str()
+fn normalize_core_prefix(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if !trimmed.contains('\\') && !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed).trim_matches('/');
+        return Cow::Borrowed(stripped);
+    }
+    let norm = trimmed.replace('\\', "/");
+    let stripped = norm.strip_prefix("./").unwrap_or(&norm);
+    Cow::Owned(stripped.trim_matches('/').to_ascii_lowercase())
 }
 
 /// Zero-allocation exact-segment-boundary check for root-anchored `--core-prefix` rules.
@@ -232,7 +234,7 @@ pub fn classify_wip_path_with_prefixes(
     path: &str,
     extra_core_prefixes: &[Box<str>],
 ) -> TriageBucket {
-    let normalized: Vec<Box<str>> = extra_core_prefixes
+    let normalized: Vec<Cow<'_, str>> = extra_core_prefixes
         .iter()
         .map(|p| normalize_core_prefix(p))
         .filter(|p| !p.is_empty())
@@ -240,7 +242,7 @@ pub fn classify_wip_path_with_prefixes(
     classify_wip_path_normalized(path, &normalized)
 }
 
-fn classify_wip_path_normalized(path: &str, normalized_prefixes: &[Box<str>]) -> TriageBucket {
+fn classify_wip_path_normalized(path: &str, normalized_prefixes: &[Cow<'_, str>]) -> TriageBucket {
     let norm = path.replace('\\', "/");
     let stripped = norm.strip_prefix("./").unwrap_or(&norm);
     let is_dir = stripped.ends_with('/');

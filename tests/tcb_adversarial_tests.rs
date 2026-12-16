@@ -953,6 +953,7 @@ fn lexer_allows_expression_binders_and_blocks_command_keywords() {
         "import Spec\nnamespace CandidateProof\ndef bad : Nat := (1]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\n.notation \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nnotation. \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ndef bad : Nat := (a..notation)\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
     ];
     for (idx, src) in blocked_commands.iter().enumerate() {
         let bad = scan_candidate_proof(src, ToolchainTier::TierACore, &[]);

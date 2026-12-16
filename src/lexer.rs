@@ -297,21 +297,22 @@ pub fn scan_candidate_proof(
                         );
                     }
                 }
-                let is_bare_or_malformed_dot =
-                    !raw.contains('.') || raw.split('.').any(str::is_empty);
-                if is_bare_or_malformed_dot {
-                    for seg in raw.split('.').filter(|s| !s.is_empty()) {
-                        let clean_seg = seg.trim_end_matches('!');
-                        if COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_seg)
-                            && !is_expression_or_binder_context(&tokens, idx, &delim_stack)
-                        {
-                            reasons.push(
-                                format!(
-                                    "STATIC_FORBIDDEN_COMMAND: '{raw}' forbidden in command/ambiguous position"
-                                )
-                                .into(),
-                            );
-                        }
+                if raw.split('.').any(str::is_empty) {
+                    reasons.push(
+                        format!("STATIC_MALFORMED_IDENT: empty segment in identifier '{raw}'")
+                            .into(),
+                    );
+                } else if !raw.contains('.') {
+                    let clean_raw = raw.trim_end_matches('!');
+                    if COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_raw)
+                        && !is_expression_or_binder_context(&tokens, idx, &delim_stack)
+                    {
+                        reasons.push(
+                            format!(
+                                "STATIC_FORBIDDEN_COMMAND: '{raw}' forbidden in command/ambiguous position"
+                            )
+                            .into(),
+                        );
                     }
                 }
                 if TACTIC_KEYWORDS.contains(&raw.as_ref()) {
