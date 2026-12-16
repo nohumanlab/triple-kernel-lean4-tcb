@@ -68,18 +68,32 @@ const COMMAND_ONLY_FORBIDDEN_KEYWORDS: &[&str] = &[
     "module",
 ];
 
+fn matching_closer(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '{' => Some('}'),
+        '[' => Some(']'),
+        '⟨' => Some('⟩'),
+        _ => None,
+    }
+}
+
 /// Strict allowlist of unambiguous expression/binder predecessors for `COMMAND_ONLY_FORBIDDEN_KEYWORDS`.
-/// Any command keyword appearing at file/statement start, after `import`/`namespace`/`section`/`end`/
-/// modifiers (`local`/`scoped`/`private`/`protected`), or in an ambiguous position fails closed.
+/// Any command keyword appearing at file/statement start, after `;`, after `import`/`namespace`/
+/// `section`/`end`/modifiers (`local`/`scoped`/`private`/`protected`), or in an ambiguous position fails closed.
 fn is_expression_or_binder_context(
     tokens: &[LexToken<'_>],
     idx: usize,
-    paren_depth: usize,
+    delim_stack: &[char],
 ) -> bool {
-    if paren_depth > 0 {
+    let prev = idx.checked_sub(1).and_then(|p| tokens.get(p));
+    if matches!(prev, Some(LexToken::Symbol(';'))) {
+        return false;
+    }
+    if !delim_stack.is_empty() {
         return true;
     }
-    let Some(prev) = idx.checked_sub(1).and_then(|p| tokens.get(p)) else {
+    let Some(prev) = prev else {
         return false;
     };
     match prev {
@@ -240,7 +254,8 @@ pub fn scan_candidate_proof(
     let mut saw_end_candidate = false;
     let mut saw_solution_decl = false;
     let mut tactic_count: u32 = 0;
-    let mut paren_depth: usize = 0;
+    let mut delim_stack: Vec<char> = Vec::new();
+    let mut saw_unbalanced_delim = false;
 
     let mut idx = 0;
     while idx < tokens.len() {
@@ -287,7 +302,7 @@ pub fn scan_candidate_proof(
                 if !has_dot {
                     let clean_raw = raw.trim_end_matches('!');
                     if COMMAND_ONLY_FORBIDDEN_KEYWORDS.contains(&clean_raw)
-                        && !is_expression_or_binder_context(&tokens, idx, paren_depth)
+                        && !is_expression_or_binder_context(&tokens, idx, &delim_stack)
                     {
                         reasons.push(
                             format!(
@@ -362,15 +377,19 @@ pub fn scan_candidate_proof(
                 idx += 1;
             }
             LexToken::Symbol(c) => {
-                if matches!(c, '(' | '{' | '[' | '⟨') {
-                    paren_depth = paren_depth.saturating_add(1);
-                } else if matches!(c, ')' | '}' | ']' | '⟩') {
-                    paren_depth = paren_depth.saturating_sub(1);
+                if let Some(closer) = matching_closer(*c) {
+                    delim_stack.push(closer);
+                } else if matches!(c, ')' | '}' | ']' | '⟩') && delim_stack.pop() != Some(*c) {
+                    saw_unbalanced_delim = true;
+                    delim_stack.clear();
                 }
                 idx += 1;
             }
             LexToken::Number(_) => idx += 1,
         }
+    }
+    if saw_unbalanced_delim || !delim_stack.is_empty() {
+        reasons.push("STATIC_UNBALANCED_DELIM: unbalanced or mismatched delimiter".into());
     }
 
     if !imports.iter().any(|m| m.as_ref() == "Spec") {

@@ -927,6 +927,9 @@ fn lexer_allows_expression_binders_and_blocks_command_keywords() {
         "import Spec\nprivate notation \"x\" => 1\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nscoped syntax \"x\" : term\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
         "import Spec\nnamespace CandidateProof\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\nmodule\n",
+        "import Spec\nnamespace CandidateProof\ndef bad : Nat := (1; notation \"x\" => 1)\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ndef bad : Nat := ) (prefix)\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
+        "import Spec\nnamespace CandidateProof\ndef bad : Nat := (1]\ntheorem solution : Spec.TargetStatement := trivial\nend CandidateProof\n",
     ];
     for (idx, src) in blocked_commands.iter().enumerate() {
         let bad = scan_candidate_proof(src, ToolchainTier::TierACore, &[]);
@@ -970,6 +973,7 @@ fn live_multi_kernel_quorum_quad_and_parallel_pool_when_toolchain_present(
         lean_bin: Some(lean_bin.clone()),
         enable_triple_kernel: true,
         kernel_policy: KernelPolicy::All,
+        timeout_ms: 60_000,
         sandbox_isolation: SandboxIsolation::Strict,
         ..VerifierConfig::default()
     };
@@ -1004,6 +1008,7 @@ fn live_multi_kernel_quorum_quad_and_parallel_pool_when_toolchain_present(
         enable_triple_kernel: true,
         enable_quad_kernel: true,
         kernel_policy: KernelPolicy::All,
+        timeout_ms: 60_000,
         sandbox_isolation: SandboxIsolation::Strict,
         ..VerifierConfig::default()
     };
@@ -1045,6 +1050,7 @@ fn live_multi_kernel_quorum_quad_and_parallel_pool_when_toolchain_present(
         enable_triple_kernel: true,
         kernel_policy: KernelPolicy::Quorum,
         jobs: 4,
+        timeout_ms: 60_000,
         sandbox_isolation: SandboxIsolation::Strict,
         ..VerifierConfig::default()
     };
