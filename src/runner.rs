@@ -409,11 +409,23 @@ fn verify_candidate_inner(
         return Ok(fail_report(problem_id, "stage4_axiom_audit", "AXIOM_DISALLOWED", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), false, None, sandbox_mode, diag, t0));
     }
 
+    let mut olean_digests: Vec<(PathBuf, Box<str>)> = Vec::with_capacity(3);
+    let mut all_oleans_nonempty = true;
+    for name in ["Spec.olean", "CandidateProof.olean", "VerifyHarness.olean"] {
+        let p = scratch.path.join(name);
+        if fs::metadata(&p).map_or(0, |m| m.len()) == 0 {
+            all_oleans_nonempty = false;
+            break;
+        }
+        let sha = sha256_file_safe(&p, policy.rlimit_fsize_bytes)?;
+        olean_digests.push((p, sha));
+    }
     let zero_trust_passed = use_trust_zero
         && args_spec.iter().any(|a| a == "--trust=0")
         && args_cand.iter().any(|a| a == "--trust=0")
         && args_h.iter().any(|a| a == "--trust=0")
-        && scratch.path.join("VerifyHarness.olean").is_file();
+        && all_oleans_nonempty
+        && olean_digests.len() == 3;
     if (cfg.require_zero_trust_replay || polarity == TargetPolarity::NegatedRefutation)
         && !zero_trust_passed
     {
@@ -429,7 +441,7 @@ fn verify_candidate_inner(
             false,
             None,
             sandbox_mode,
-            "ZERO_TRUST_REPLAY_FAIL: --trust=0 single-pass artifact invariant unmet".into(),
+            "ZERO_TRUST_REPLAY_FAIL: --trust=0 single-pass artifact digest invariant unmet".into(),
             t0,
         ));
     }
@@ -450,6 +462,15 @@ fn verify_candidate_inner(
             return Ok(fail_report(problem_id, "stage5b_triple_kernel", "TRIPLE_KERNEL_REJECT", spec_sha_pre, candidate_sha, static_report, falsifier_report, Some(axiom_report), zero_trust_passed, Some(tk), sandbox_mode, diag, t0));
         }
         triple_report = Some(tk);
+    }
+
+    for (p, pre_sha) in olean_digests {
+        let post_sha = sha256_file_safe(&p, policy.rlimit_fsize_bytes)?;
+        if pre_sha != post_sha {
+            return Err(VerifierError::ImmutableViolation(
+                format!("Compiled .olean artifact drifted during '{problem_id}'").into(),
+            ));
+        }
     }
 
     let spec_sha_post = sha256_file_safe(spec_path, MAX_SPEC_OR_MANIFEST_BYTES)?;

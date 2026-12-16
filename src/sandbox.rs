@@ -597,6 +597,12 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         p_args
     };
 
+    if scratch_dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(VerifierError::UnsafeFile {
+            path: scratch_dir.to_path_buf(),
+            reason: "parent-directory '..' traversal forbidden in scratch_dir".into(),
+        });
+    }
     // Default `rlimit_nproc` is `None` (caller opt-in) because Lean 4 / Lake worker threads
     // share the process user's RLIMIT_NPROC quota and a low static cap causes flaky pthread EAGAIN.
     let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
@@ -605,7 +611,7 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
     let mut inner_args = build_prlimit_args(bin);
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
-    let mut cmd = {
+    let (mut cmd, trampoline_guard): (Command, Option<(PathBuf, Box<str>)>) = {
         #[cfg(target_os = "linux")]
         {
             let mode_opt = match policy.sandbox_isolation {
@@ -614,12 +620,16 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                 SandboxIsolation::RlimitOnly => None,
             };
             if let Some(mode_str) = mode_opt {
-                let trampoline = resolve_trampoline_exe()?;
+                let trampoline = validate_executable_candidate(&resolve_trampoline_exe()?)?;
+                let trampoline_sha = crate::sha256::sha256_file_safe(
+                    &trampoline,
+                    crate::sha256::MAX_TOOLCHAIN_BIN_BYTES,
+                )?;
                 let mut c = Command::new(&trampoline);
                 c.arg("__sandbox-exec")
                     .arg("--rw")
                     .arg(scratch_dir);
-                let toolchain_root = policy
+                let toolchain_root_raw = policy
                     .lean_bin
                     .parent()
                     .and_then(Path::parent)
@@ -630,7 +640,23 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                                 .into(),
                         )
                     })?;
-                c.arg("--ro").arg(toolchain_root);
+                if toolchain_root_raw
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(VerifierError::UnsafeFile {
+                        path: toolchain_root_raw.to_path_buf(),
+                        reason: "parent-directory '..' traversal forbidden in toolchain_root"
+                            .into(),
+                    });
+                }
+                let toolchain_root = fs::canonicalize(toolchain_root_raw).map_err(|source| {
+                    VerifierError::Io {
+                        path: toolchain_root_raw.to_path_buf(),
+                        source,
+                    }
+                })?;
+                c.arg("--ro").arg(&toolchain_root);
                 for ro in &policy.extra_ro_paths {
                     if ro.components().any(|c| matches!(c, Component::ParentDir)) {
                         return Err(VerifierError::UnsafeFile {
@@ -642,14 +668,14 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
                     c.arg("--ro").arg(ro);
                 }
                 c.arg("--mode").arg(mode_str).arg("--").arg(&prlimit_bin);
-                c
+                (c, Some((trampoline, trampoline_sha)))
             } else {
-                Command::new(&prlimit_bin)
+                (Command::new(&prlimit_bin), None)
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Command::new(&prlimit_bin)
+            (Command::new(&prlimit_bin), None)
         }
     };
 
@@ -732,6 +758,18 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
         return Err(VerifierError::ImmutableViolation(
             "PRLIMIT_BINARY_DRIFT: /usr/bin/prlimit mutated during sandboxed execution".into(),
         ));
+    }
+    if let Some((trampoline_p, trampoline_sha_pre)) = trampoline_guard {
+        let trampoline_sha_post = crate::sha256::sha256_file_safe(
+            &trampoline_p,
+            crate::sha256::MAX_TOOLCHAIN_BIN_BYTES,
+        )?;
+        if trampoline_sha_pre != trampoline_sha_post {
+            return Err(VerifierError::ImmutableViolation(
+                "TRAMPOLINE_BINARY_DRIFT: sandbox trampoline binary mutated during execution"
+                    .into(),
+            ));
+        }
     }
     let exit_code = exit_status.and_then(|s| s.code());
     if policy.sandbox_isolation == SandboxIsolation::Strict
