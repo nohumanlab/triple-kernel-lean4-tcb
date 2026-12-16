@@ -600,7 +600,8 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
     // Default `rlimit_nproc` is `None` (caller opt-in) because Lean 4 / Lake worker threads
     // share the process user's RLIMIT_NPROC quota and a low static cap causes flaky pthread EAGAIN.
     let prlimit_bin = validate_executable_candidate(Path::new("/usr/bin/prlimit"))?;
-    let _ = crate::sha256::sha256_file_safe(&prlimit_bin, crate::sha256::MAX_TOOLCHAIN_BIN_BYTES)?;
+    let prlimit_sha_pre =
+        crate::sha256::sha256_file_safe(&prlimit_bin, crate::sha256::MAX_TOOLCHAIN_BIN_BYTES)?;
     let mut inner_args = build_prlimit_args(bin);
     inner_args.extend(args.iter().map(|s| s.as_ref().to_os_string()));
 
@@ -718,6 +719,13 @@ pub fn run_sandboxed_bin<S: AsRef<OsStr>>(
 
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+    let prlimit_sha_post =
+        crate::sha256::sha256_file_safe(&prlimit_bin, crate::sha256::MAX_TOOLCHAIN_BIN_BYTES)?;
+    if prlimit_sha_pre != prlimit_sha_post {
+        return Err(VerifierError::ImmutableViolation(
+            "PRLIMIT_BINARY_DRIFT: /usr/bin/prlimit mutated during sandboxed execution".into(),
+        ));
+    }
     let exit_code = exit_status.and_then(|s| s.code());
     if policy.sandbox_isolation == SandboxIsolation::Strict
         && exit_code == Some(i32::from(SANDBOX_PREFLIGHT_EXIT_CODE))
